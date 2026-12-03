@@ -139,9 +139,10 @@ detect_period_policy() {
 
 # Calculate age of any period format in days (from period start date).
 # NOTE: For orphan retention, use calculate_orphan_age() (lives in
-#       retention_module.sh — SQL-backed) instead. This function
-#       calculates from period START which is wrong for retention
-#       decisions on orphans.
+#       retention_module.sh — SQL-backed) instead. It ages an orphan from
+#       its last recorded successful backup and falls back to this
+#       function's period START age only when none is recorded, the
+#       catalogue cannot be read, or the recorded time cannot be parsed.
 #
 # Implementation lifted from modules/rotation_module.sh::calculate_period_age
 # verbatim (the production path — U2). The shim that lived in

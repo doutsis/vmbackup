@@ -17,6 +17,16 @@
 #   - Chain health:        SQLite chain_health table (via sqlite_chain_health_summary)
 #   - Storage info:        Filesystem (df/du)
 #   - Log attachment:      vmbackup.log (session-filtered)
+#   - VMs not in libvirt:  the stranded-directory sweep's in-process STRANDED_*
+#                          results (modules/retention_module.sh), not SQLite,
+#                          among them what the session's reclaim recorded
+#                          doing with each directory it acted on
+#                          (STRANDED_DIR_DONE) and, for a session whose sweep
+#                          could not use its libvirt listing, the reason
+#                          (STRANDED_SWEEP_REASON)
+#   - Unfinished session:  how it ended and which replication kinds are
+#                          enabled come from the caller (send_backup_report's
+#                          $4 and $5), not SQLite
 #
 # Usage:
 #   source email_report_module.sh
@@ -371,11 +381,26 @@ get_todays_log() {
 #################################################################################
 
 # Build the email body from SQLite database
-# All data is scoped to the current session via SQLITE_CURRENT_SESSION_ID
+# All data is scoped to the current session via SQLITE_CURRENT_SESSION_ID,
+# except the closing "VMs NOT IN LIBVIRT" section, which comes from this
+# session's in-process STRANDED_* results (build_stranded_dirs_section), and,
+# for a session that did not finish, the statement of how it ended above the
+# first section and the "Not completed in this session" replication lines,
+# which come from the caller's arguments $4 and $5
 build_email_body() {
     local start_time="$1"
     local end_time="$2"
     local date_str="$3"
+    # 157: $4 and $5 are send_backup_report's, passed on as received (its
+    # header says what each holds).
+    local unfinished="${4:-}"
+    local unfinished_repl_kinds="${5:-}"
+    local unfinished_statement="" local_no_result="" cloud_no_result=""
+    if [[ -n "$unfinished" ]]; then
+        unfinished_statement="$(build_unfinished_statement "$unfinished")"$'\n\n'
+        [[ " $unfinished_repl_kinds " == *" local "* ]] && local_no_result="Not completed in this session"
+        [[ " $unfinished_repl_kinds " == *" cloud "* ]] && cloud_no_result="Not completed in this session"
+    fi
     
     local body=""
     local success_count=0
@@ -437,10 +462,10 @@ ${cloud_details}"
         fi
         [[ -z "$local_replication_section" ]] && local_replication_section="
 --- LOCAL REPLICATION ---
-Not configured"
+${local_no_result:-Not configured}"
         [[ -z "$cloud_replication_section" ]] && cloud_replication_section="
 --- CLOUD REPLICATION ---
-Not configured"
+${cloud_no_result:-Not configured}"
 
         local total_backup_bytes=$(get_total_backup_size "$EMAIL_BACKUP_PATH")
         local available_bytes=$(get_available_space "$EMAIL_BACKUP_PATH")
@@ -462,7 +487,7 @@ Duration: $duration_text
 
 No backups were performed — this was a replication-only session.
 
---- STORAGE ($EMAIL_BACKUP_PATH) ---
+${unfinished_statement}--- STORAGE ($EMAIL_BACKUP_PATH) ---
 Used: $total_backup_fmt
 Free: $available_fmt$available_pct
 $local_replication_section$cloud_replication_section
@@ -645,14 +670,16 @@ ${cloud_details}"
         fi
     fi
     
-    # Default sections when no data
+    # Default sections when no data: "Disabled", or, when the session did not
+    # finish, "Not completed in this session" for a kind enabled for the
+    # instance ($4, $5)
     [[ -z "$local_replication_section" ]] && local_replication_section="
 --- LOCAL REPLICATION ---
-Disabled"
+${local_no_result:-Disabled}"
     
     [[ -z "$cloud_replication_section" ]] && cloud_replication_section="
 --- CLOUD REPLICATION ---
-Disabled"
+${cloud_no_result:-Disabled}"
     
     # Build EXCLUDED section (inline list, multiple per line)
     local excluded_section=""
@@ -713,7 +740,7 @@ Started: $start_time
 Finished: $end_time
 Duration: $duration_text
 
---- SUMMARY ---
+${unfinished_statement}--- SUMMARY ---
 $summary_lines
 
 --- BACKUP DETAILS ($included_count VMs) ---
@@ -726,19 +753,150 @@ Free: $available_fmt$available_pct
 $local_replication_section$cloud_replication_section$excluded_section
 
 Log: vmbackup-$date_str.txt"
-    
+    body+=$(build_stranded_dirs_section)  # 145 (E1): the "VMs NOT IN LIBVIRT" section, if any
     echo "$body"
 }
 
-# Build subject line from database
+#-------------------------------------------------------------------------------
+# build_stranded_dirs_section - 145 (E1): the "VMs NOT IN LIBVIRT" email section
+#
+# One entry per backup directory that the stranded-directory sweep
+# (run_stranded_dir_sweep, modules/retention_module.sh) logged THIS session as
+# belonging to a VM that is not in libvirt, built only from the result
+# globals: the VM name and path as its WARN line shows them
+# (STRANDED_DIR_VM_SHOWN, STRANDED_DIR_PATH_SHOWN), then the line's status
+# text verbatim (STRANDED_DIR_STATUS) - unless the reclaim
+# (run_stranded_dir_reclaim) has recorded what it did with the directory
+# (156: STRANDED_DIR_DONE, "<outcome>|<reasons>", recorded only in a real run
+# without RETENTION_ORPHAN_DRY_RUN='true', once it has finished with the
+# directory). Such an entry says that in place of the countdown, by the
+# outcome: 'gone' removed, 'skipped' not cleaned up, 'kept' kept, and
+# 'kept_removed' partly removed and kept - each but 'gone' with the reasons
+# the reclaim's log lines gave and, for a kept directory ('kept',
+# 'kept_removed'), the check's own clause on content vmbackup did not write
+# (STRANDED_DIR_FOREIGN, part of its WARN line). Nothing here reads the clock
+# or recomputes the days, so every other entry says exactly what its log line
+# said when the sweep ran; the heading gives the number of entries listed and
+# no time of day.
+#
+# An entry is listed only when the name, path and status are all recorded,
+# non-empty, at the same index: the SIGTERM handler and the exit trap build
+# this report in the sweep's own shell, possibly while the sweep is still
+# appending to its arrays, so a half-recorded directory is left out rather
+# than printed without its name, path or status, and the heading counts only
+# the entries listed. The reclaim's record of a directory is set in one
+# assignment, so such a report finds it whole or not at all: a directory the
+# reclaim has not finished with shows its status.
+#
+# A session whose sweep could not use its libvirt listing
+# (STRANDED_SWEEP_STATE 'unusable') gets a "VMs NOT IN LIBVIRT (not checked)"
+# section instead: one line saying the backup directories were not checked
+# against libvirt, with the reason the sweep recorded (STRANDED_SWEEP_REASON),
+# and no entry. Otherwise it prints nothing unless STRANDED_SWEEP_STATE is
+# 'checked' (the sweep used its libvirt listing) and at least one entry is
+# listed in full. This module only READS the STRANDED_* globals and must
+# never declare or reset them: vmbackup.sh re-sources this file in its
+# signal/exit handlers. When it prints, the output starts with two newlines,
+# which body+=$(...) keeps, so the section follows the body's last line
+# ("Log: ...") after one blank line.
+#-------------------------------------------------------------------------------
+build_stranded_dirs_section() {
+    # 156: a session whose check could not use libvirt's VM list says so,
+    # with the reason the check recorded (run_stranded_dir_sweep sets
+    # STRANDED_SWEEP_REASON before STRANDED_SWEEP_STATE), and lists no directory.
+    if [[ "${STRANDED_SWEEP_STATE:-}" == "unusable" ]]; then
+        printf '\n\n%s\n%s' "--- VMs NOT IN LIBVIRT (not checked) ---" \
+            "⚠ Backup directories were not checked against libvirt in this session${STRANDED_SWEEP_REASON:+: ${STRANDED_SWEEP_REASON}}"
+        return 0
+    fi
+    [[ "${STRANDED_SWEEP_STATE:-}" == "checked" ]] || return 0
+    local _sd_i _sd_count=0 _sd_entries="" _sd_text="" _sd_done="" _sd_why=""
+    for _sd_i in "${!STRANDED_DIR_STATUS[@]}"; do
+        [[ -n "${STRANDED_DIR_VM_SHOWN[$_sd_i]:-}" \
+            && -n "${STRANDED_DIR_PATH_SHOWN[$_sd_i]:-}" \
+            && -n "${STRANDED_DIR_STATUS[$_sd_i]:-}" ]] || continue
+        # 156: once the reclaim has recorded what it did with this directory
+        # (STRANDED_DIR_DONE[i], "<outcome>|<reasons>", set in one assignment)
+        # the entry says that; until then, and for a directory it did not act
+        # on, the check's status as before. Read only, never set here.
+        _sd_text="${STRANDED_DIR_STATUS[$_sd_i]}"
+        _sd_done="${STRANDED_DIR_DONE[$_sd_i]:-}"
+        if [[ -n "$_sd_done" ]]; then
+            _sd_why="${_sd_done#*|}"
+            case "${_sd_done%%|*}" in
+                gone)         _sd_text="removed in this session, with everything in it" ;;
+                skipped)      _sd_text="not cleaned up in this session${_sd_why:+: ${_sd_why}}" ;;
+                kept)         _sd_text="kept in this session: ${_sd_why:-the log gives no reason}" ;;
+                kept_removed) _sd_text="partly removed in this session; kept: ${_sd_why:-the log gives no reason}" ;;
+            esac
+        fi
+        _sd_entries+=$'\n'"⚠ VM '${STRANDED_DIR_VM_SHOWN[$_sd_i]}' (${STRANDED_DIR_PATH_SHOWN[$_sd_i]}): ${_sd_text}"
+        _sd_count=$(( _sd_count + 1 ))
+    done
+    (( _sd_count > 0 )) || return 0
+    printf '\n\n%s%s' "--- VMs NOT IN LIBVIRT (${_sd_count}) ---" "$_sd_entries"
+}
+
+# 157: the body's statement of how a session that did not finish ended.
+#   $1 = "stopped" (SIGTERM), "interrupted" (SIGINT) or "error:<exit status>"
+#        (a non-zero exit before the session's normal end)
+# Prints one line, without a newline: that the run did not finish and which
+# of the three ways it was; for an error, the exit status and its kind as
+# lib/exit_codes.sh names it (no kind for a status it does not name).
+# The numbers after ":-" in the patterns are that file's own values, used only
+# when this module is sourced without it (vmbackup.sh always loads it). Any
+# other $1 prints only that the run did not finish: a fail-safe, the callers
+# pass no such value.
+build_unfinished_statement() {
+    local how="${1:-}"
+    case "$how" in
+        stopped)
+            printf '%s' "This run did not finish: it was stopped (SIGTERM) - a service stop, the service time limit or a shutdown."
+            ;;
+        interrupted)
+            printf '%s' "This run did not finish: it was interrupted (SIGINT, for example Ctrl-C)."
+            ;;
+        error:*)
+            local code="${how#error:}" kind=""
+            case "$code" in
+                "${EXIT_ERROR:-1}")      kind="error" ;;
+                "${EXIT_CONFIG:-2}")     kind="config" ;;
+                "${EXIT_LOCK:-3}")       kind="lock" ;;
+                "${EXIT_STORAGE:-4}")    kind="storage" ;;
+                "${EXIT_VM:-5}")         kind="VM" ;;
+                "${EXIT_TOOL:-6}")       kind="tool" ;;
+                "${EXIT_USAGE:-7}")      kind="usage" ;;
+                "${EXIT_DEPENDENCY:-8}") kind="dependency" ;;
+            esac
+            if [[ -n "$kind" ]]; then
+                printf '%s' "This run did not finish: it ended early with an error (exit status $code: $kind)."
+            else
+                printf '%s' "This run did not finish: it ended early with an error (exit status $code)."
+            fi
+            ;;
+        *)
+            printf '%s' "This run did not finish."
+            ;;
+    esac
+}
+
+# Build subject line from database. A session that did not finish ($4) gets
+# a subject that says so and never "OK"; its counts are those of its per-VM
+# records, not of its sessions row (a replicate-only or prune subject has no
+# counts). A finished run with no failed VM whose local copy or cloud upload
+# did not succeed ends "- INCOMPLETE" rather than "- OK".
 # Parameters:
 #   $1 = session_start (HH:MM:SS) - unused, kept for API compat
 #   $2 = session_end (HH:MM:SS) - unused, kept for API compat
 #   $3 = date_str (YYYY-MM-DD)
+#   $4 = 157: how the session ended when it did not finish (see
+#        send_backup_report; only whether it is set is read here); empty = it
+#        finished
 build_subject() {
     local session_start="$1"
     local session_end="$2"
     local date_str="$3"
+    local unfinished="${4:-}"
     
     local success_count=0
     local failed_count=0
@@ -746,7 +904,7 @@ build_subject() {
     local excluded_count=0
     
     # FF-97 (v3): EMAIL_SUBJECT_PREFIX REPLACES the hardcoded 'VM Backup' lead on
-    # main subjects and is PREPENDED to replicate-only subjects only when set;
+    # main subjects and is PREPENDED to replicate-only and prune subjects only when set;
     # unset/empty leaves every subject byte-identical to the pre-lever format
     # (the shipped config carries the value ACTIVE, so default installs see the
     # lead change to '[VM Backup] - ...'; no subject is ever double-stamped).
@@ -761,12 +919,21 @@ build_subject() {
         summary_row=$(sqlite_query_session_summary 2>/dev/null)
         if [[ -n "$summary_row" ]]; then
             IFS='|' read -r _total _success _failed _skipped _excluded _bytes _status _stype <<< "$summary_row"
-            # Replicate-only session — distinct subject line
-            if [[ "$_stype" == "replicate_only" ]]; then
-                if [[ "$_status" == "failed" ]]; then
-                    echo "${rprefix}Replication Only — ${EMAIL_HOSTNAME:-$(hostname -s)} — FAILED"
+            # Replicate-only and prune sessions — a distinct subject line of
+            # their own (157-Q9: a prune's was the backup form, "OK" even when
+            # it ended with errors)
+            local _own_subject=""
+            case "$_stype" in
+                replicate_only) _own_subject="Replication Only" ;;
+                prune)          _own_subject="Prune" ;;
+            esac
+            if [[ -n "$_own_subject" ]]; then
+                if [[ -n "$unfinished" ]]; then
+                    echo "${rprefix}${_own_subject} — ${EMAIL_HOSTNAME:-$(hostname -s)} — DID NOT FINISH"
+                elif [[ "$_status" == "failed" ]]; then
+                    echo "${rprefix}${_own_subject} — ${EMAIL_HOSTNAME:-$(hostname -s)} — FAILED"
                 else
-                    echo "${rprefix}Replication Only — ${EMAIL_HOSTNAME:-$(hostname -s)} — OK"
+                    echo "${rprefix}${_own_subject} — ${EMAIL_HOSTNAME:-$(hostname -s)} — OK"
                 fi
                 return
             fi
@@ -777,8 +944,44 @@ build_subject() {
         fi
     fi
     
+    # 157: a session that did not finish. Its own row may not be written yet
+    # or may hold zeros, so the counts are those of its per-VM records, and
+    # the subject says that the run did not finish.
+    if [[ -n "$unfinished" ]]; then
+        local _uf_row="" _uf_total=0 _uf_success=0 _uf_failed=0 _uf_skipped=0 _uf_excluded=0 _uf_bytes=0
+        if declare -f sqlite_query_session_vm_counts >/dev/null 2>&1; then
+            _uf_row=$(sqlite_query_session_vm_counts 2>/dev/null)
+        fi
+        if [[ -n "$_uf_row" ]]; then
+            IFS='|' read -r _uf_total _uf_success _uf_failed _uf_skipped _uf_excluded _uf_bytes <<< "$_uf_row"
+        fi
+        if [[ "${_uf_failed:-0}" -gt 0 ]]; then
+            echo "${lead} - ${_uf_success:-0} backed up, ${_uf_excluded:-0} excluded, ${_uf_failed:-0} FAILED - DID NOT FINISH"
+        else
+            echo "${lead} - ${_uf_success:-0} backed up, ${_uf_excluded:-0} excluded - DID NOT FINISH"
+        fi
+        return
+    fi
+
+    # 135-Q2 and OBS-32: a run with no failed VM whose local copy or cloud
+    # upload did not succeed in this session — a local or cloud record of its
+    # own whose status is neither "success" nor "disabled", from the rows the
+    # body's local and cloud sections show — is not "OK". A record of any
+    # other endpoint type changes nothing. The subject names no cause; the
+    # body shows it.
+    local copy_incomplete=0
+    if [[ "$failed_count" -eq 0 ]] && declare -f sqlite_query_session_replication >/dev/null 2>&1; then
+        local _ep_name _ep_type _ep_transport _ep_status _ep_rest
+        while IFS='|' read -r _ep_name _ep_type _ep_transport _ep_status _ep_rest; do
+            [[ "$_ep_type" == "local" || "$_ep_type" == "cloud" ]] || continue
+            [[ "$_ep_status" != "success" && "$_ep_status" != "disabled" ]] && copy_incomplete=1
+        done < <(sqlite_query_session_replication 2>/dev/null)
+    fi
+
     if [[ "$failed_count" -gt 0 ]]; then
         echo "${lead} - $success_count backed up, $excluded_count excluded, $failed_count FAILED"
+    elif [[ "$copy_incomplete" -eq 1 ]]; then
+        echo "${lead} - $success_count backed up, $excluded_count excluded - INCOMPLETE"
     else
         echo "${lead} - $success_count backed up, $excluded_count excluded - OK"
     fi
@@ -847,12 +1050,18 @@ send_email() {
 #   $1 = backup start time (HH:MM:SS)
 #   $2 = backup end time (HH:MM:SS) - optional, defaults to now
 #   $3 = overall status: "success", "failed", "partial" (optional)
+#   $4 = 157: how the session ended when it did not finish - "stopped",
+#        "interrupted" or "error:<exit status>" (optional; empty = it finished)
+#   $5 = 157: the replication kinds enabled for the instance - "local", "cloud"
+#        or "local cloud" (optional; read only when $4 is set)
 #
 # Returns: 0 on success, 1 on failure, 2 if skipped (disabled)
 send_backup_report() {
     local start_time="${1:-$(date '+%Y-%m-%d %H:%M:%S')}"
     local end_time="${2:-$(date '+%Y-%m-%d %H:%M:%S')}"
     local overall_status="${3:-success}"
+    local unfinished="${4:-}"
+    local unfinished_repl_kinds="${5:-}"
     local date_str=$(date '+%Y-%m-%d')
     
     # Initialize paths if not already done
@@ -883,8 +1092,8 @@ send_backup_report() {
     fi
     
     # Build email content (session-scoped DB queries)
-    local subject=$(build_subject "$start_time" "$end_time" "$date_str")
-    local body=$(build_email_body "$start_time" "$end_time" "$date_str")
+    local subject=$(build_subject "$start_time" "$end_time" "$date_str" "$unfinished")
+    local body=$(build_email_body "$start_time" "$end_time" "$date_str" "$unfinished" "$unfinished_repl_kinds")
     
     # Get current session's log portion (filtered by start_time, not entire day)
     local today_log=$(get_todays_log "$log_file" "$date_str" "$start_time")

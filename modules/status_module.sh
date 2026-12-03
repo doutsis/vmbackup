@@ -251,6 +251,37 @@ _csv_field() {
     fi
 }
 
+# Render an unrecognised configured rotation policy for --status --policies as
+# INVALID:<encoded raw value>, with no trailing newline. This is the one value
+# domain of that report: preamble, terminal policy column, CSV columns 2 and 10.
+# A per-VM cell appends -><policy actually applied>.
+# Encoding: percent-encode % -> %25 FIRST (so the encoding reverses), then
+# | -> %7C, > -> %3E, , -> %2C, " -> %22; then printf '%q', which shell-quotes
+# the result and renders control bytes (CR, LF, TAB) in a $'...' form, so no
+# raw control byte is emitted.
+# Layers per surface, outermost first:
+#   terminal table  column -t alignment, over %q, over percent-encoding. %7C
+#                   because column -t -s '|' splits on every |, backslashed or
+#                   not; %3E so the only > in a cell is the -> arrow's.
+#   preamble        printed as is, not column-aligned: %q over percent-encoding.
+#   CSV             columns 2 and 10 written unquoted: %q over percent-encoding,
+#                   which leaves no comma, double quote, CR or LF to break a
+#                   row. Column 1 (vm_name) goes through _csv_field instead.
+# Where the value ends: in a per-VM cell at the ->; in CSV column 10 at the
+# field end; in a preamble line at the end of the %q word, i.e. the first space
+# not escaped as "\ " or, for a $'...' form, its closing quote.
+# To decode: take the text after INVALID: up to that end, undo %q, then %22,
+# %2C, %3E, %7C, and %25 last.
+_invalid_policy_label() {
+    local v="$1"
+    v=${v//\%/%25}
+    v=${v//\|/%7C}
+    v=${v//\>/%3E}
+    v=${v//,/%2C}
+    v=${v//\"/%22}
+    printf 'INVALID:%q' "$v"
+}
+
 #################################################################################
 # REPORT FUNCTIONS
 #################################################################################
@@ -843,6 +874,18 @@ _status_policies() {
         return 1
     }
 
+    # Fail closed without the policy predicates or the safe-default name: every
+    # predicate call would return 127, misjudging each VM's configured policy,
+    # and the disclosure line would name no fallback policy.
+    local missing=""
+    declare -f is_known_rotation_policy &>/dev/null || missing+=" is_known_rotation_policy"
+    declare -f vm_configured_policy_is_known &>/dev/null || missing+=" vm_configured_policy_is_known"
+    declare -f _rotation_policy_safe_default &>/dev/null || missing+=" _rotation_policy_safe_default"
+    if [[ -n "$missing" ]]; then
+        echo "Error: rotation module does not define:$missing — cannot report configured rotation policies" >&2
+        return 1
+    fi
+
     # Get raw chain/orphan data from DB
     local data
     data=$(sqlite_query_policy_summary "pipe")
@@ -851,7 +894,16 @@ _status_policies() {
     # Instance-level values for preamble/context columns
     local default_policy="${BACKUP_ROTATION_POLICY:-monthly}"
     local default_limit
-    default_limit=$(get_retention_limit "$default_policy")
+    local default_known=true default_display="$default_policy"
+    if is_known_rotation_policy "$default_policy"; then
+        default_limit=$(get_retention_limit "$default_policy")
+    else
+        # Retention refuses an unrecognised default, so its limit is 0. Not
+        # looked up: the case-based lookups honour a sourced nocasematch.
+        default_known=false
+        default_display=$(_invalid_policy_label "$default_policy")
+        default_limit=0
+    fi
     local orphan_enabled="${RETENTION_ORPHAN_ENABLED:-true}"
     local orphan_max="${RETENTION_ORPHAN_MAX_AGE_DAYS:-90}"
     local orphan_min="${RETENTION_ORPHAN_MIN_AGE_DAYS:-7}"
@@ -859,17 +911,24 @@ _status_policies() {
     # Terminal preamble
     if [[ "$csv" != "true" ]]; then
         local retention_var
-        case "$default_policy" in
-            daily)   retention_var="RETENTION_DAYS" ;;
-            weekly)  retention_var="RETENTION_WEEKS" ;;
-            monthly) retention_var="RETENTION_MONTHS" ;;
-            *)       retention_var="RETENTION_LIMIT" ;;
-        esac
-        echo "Instance default policy: $default_policy ($retention_var=$default_limit)"
+        if [[ "$default_known" == "true" ]]; then
+            case "$default_policy" in
+                daily)   retention_var="RETENTION_DAYS" ;;
+                weekly)  retention_var="RETENTION_WEEKS" ;;
+                monthly) retention_var="RETENTION_MONTHS" ;;
+                *)       retention_var="RETENTION_LIMIT" ;;
+            esac
+        else
+            retention_var="RETENTION_LIMIT"
+        fi
+        printf '%s\n' "Instance default policy: $default_display ($retention_var=$default_limit)"
         if [[ "$orphan_enabled" == "true" ]]; then
             echo "Orphan retention: enabled, max_age=$orphan_max days, min_age=$orphan_min days"
         else
             echo "Orphan retention: disabled"
+        fi
+        if [[ "$default_known" != "true" ]]; then
+            printf '%s\n' "Configured default rotation policy $default_display is not a known policy - VMs inheriting it are backed up under $(_rotation_policy_safe_default), and no retention tier removes their backups until the value is corrected"
         fi
         echo ""
     fi
@@ -908,6 +967,18 @@ _status_policies() {
         local vm_ret_limit
         vm_ret_limit=$(get_retention_limit "$vm_policy")
 
+        # Displayed policy: an unrecognised configured value (judged at
+        # get_vm_rotation_policy's own precedence) is shown with the policy
+        # actually applied. The sentinel keeps trailing newlines in the value.
+        local configured configured_rc
+        configured=$(vm_configured_policy_is_known "$vm_name"; rc=$?; printf 'x'; exit "$rc")
+        configured_rc=$?
+        configured="${configured%x}"
+        local policy_cell="$vm_policy"
+        if [[ $configured_rc -ne 0 ]]; then
+            policy_cell="$(_invalid_policy_label "$configured")->$vm_policy"
+        fi
+
         # Retention status
         local retention_status="—"
         if [[ "$vm_policy" != "accumulate" && "$vm_policy" != "never" && "$vm_ret_limit" -gt 0 ]]; then
@@ -932,16 +1003,16 @@ _status_policies() {
             local o_max_val="$orphan_max"
             local o_min_val="$orphan_min"
             [[ "$orphan_enabled" != "true" ]] && o_max_val="—" && o_min_val="—"
-            output+=$'\n'"$(_csv_field "$vm_name"),$vm_policy,$override,$vm_ret_limit,$chains,$orphans,$oldest_backup,$retention_status,$orphan_ages_out,$default_policy,$default_limit,$o_max_val,$o_min_val"
+            output+=$'\n'"$(_csv_field "$vm_name"),$policy_cell,$override,$vm_ret_limit,$chains,$orphans,$oldest_backup,$retention_status,$orphan_ages_out,$default_display,$default_limit,$o_max_val,$o_min_val"
         else
-            output+=$'\n'"$vm_name|$vm_policy|$override|$vm_ret_limit|$chains|$orphans|$oldest_backup|$retention_status|$orphan_ages_out"
+            output+=$'\n'"$vm_name|$policy_cell|$override|$vm_ret_limit|$chains|$orphans|$oldest_backup|$retention_status|$orphan_ages_out"
         fi
     done <<< "$data"
 
     if [[ "$csv" == "true" ]]; then
-        echo "$output"
+        printf '%s\n' "$output"
     else
-        echo "$output" | column -t -s '|'
+        printf '%s\n' "$output" | column -t -s '|'
     fi
 }
 

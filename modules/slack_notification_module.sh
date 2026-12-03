@@ -117,12 +117,17 @@ _slack_json_escape() {
 #   $1 - start_time string
 #   $2 - end_time string
 #   $3 - overall_status (success|partial|failed|unknown)
+#   $4 - 157: how the session ended when it did not finish ("stopped",
+#        "interrupted" or "error:<exit status>"; optional, empty = it
+#        finished). Only whether it is set is read: it selects where the
+#        totals come from.
 # Returns: 0 on success, 1 on transport failure, 2 if intentionally skipped
 #-------------------------------------------------------------------------------
 send_slack_notification() {
     local start_time="${1:-unknown}"
     local end_time="${2:-$(date '+%Y-%m-%d %H:%M:%S %Z')}"
     local overall_status="${3:-unknown}"
+    local unfinished="${4:-}"
 
     if [[ "${SLACK_MODULE_AVAILABLE:-0}" -ne 1 ]]; then
         return 2
@@ -145,9 +150,21 @@ send_slack_notification() {
         *)       color="#888888"; emoji=":grey_question:";    status_label="UNKNOWN" ;;
     esac
 
-    # Pull session totals from SQLite if available; otherwise leave blank.
+    # Pull session totals from SQLite if available (a finished session's from
+    # its sessions row, an unfinished one's from its per-VM records, see
+    # below); otherwise leave blank.
     local total=0 ok=0 fail=0 skip=0 excl=0 bytes=0
-    if declare -f sqlite_query_session_summary >/dev/null 2>&1; then
+    if [[ -n "$unfinished" ]]; then
+        # 157: a session that did not finish - its own row may not be written
+        # yet or may hold zeros, so the totals are those of its per-VM records.
+        if declare -f sqlite_query_session_vm_counts >/dev/null 2>&1; then
+            local vm_counts
+            vm_counts=$(sqlite_query_session_vm_counts 2>/dev/null)
+            if [[ -n "$vm_counts" ]]; then
+                IFS='|' read -r total ok fail skip excl bytes <<<"$vm_counts"
+            fi
+        fi
+    elif declare -f sqlite_query_session_summary >/dev/null 2>&1; then
         local row
         row=$(sqlite_query_session_summary 2>/dev/null | head -1)
         if [[ -n "$row" ]]; then

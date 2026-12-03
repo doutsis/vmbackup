@@ -55,7 +55,7 @@
 #
 # DISCLAIMER
 # ==========
-# 100% vibe coded. Could be 100% wrong.
+# 100% vibe coded. Could be %100 wrong.
 # Appropriate testing in any and all environments is required.
 # Build your own confidence that the backups work.
 # Backups are only as good as your restores.
@@ -282,7 +282,7 @@ PRUNE (standalone cleanup — no backup session):
         archives:<period>     Remove .archives/ in a specific period (requires --vm)
         chain:<name>          Remove one archived chain (requires --vm)
         period:<period_id>    Remove entire period directory (requires --vm)
-        all                   Remove everything for a VM (requires --vm)
+        all                   Remove every period directory of a VM, then the VM directory if empty (requires --vm)
     --vm NAME               Scope prune to a single VM (required for most targets)
     --yes, -y               Skip confirmation prompt (for scripted use)
 
@@ -330,7 +330,7 @@ EXAMPLES:
     sudo vmbackup.sh --prune list --vm myvm                   # Single VM inventory
     sudo vmbackup.sh --prune archives --vm myvm               # Remove VM archives
     sudo vmbackup.sh --prune archives --dry-run               # Preview archive removal
-    sudo vmbackup.sh --prune all --vm myvm --yes              # ⚠ DESTRUCTIVE: removes all backups for myvm
+    sudo vmbackup.sh --prune all --vm myvm --yes              # ⚠ DESTRUCTIVE: removes every period of myvm
     sudo vmbackup.sh --replicate-only                         # Both local + cloud
     sudo vmbackup.sh --replicate-only local --dry-run         # Preview local only
     sudo vmbackup.sh --cancel-replication                     # Cancel replication
@@ -604,6 +604,7 @@ declare -A _CONFIG_REMOVED_IN=(
     [OFFLINE_CHANGE_DETECTION_THRESHOLD]="0.5.5"
     [EMAIL_INCLUDE_REPLICATION]="0.5.5"
     [EMAIL_INCLUDE_DISK_SPACE]="0.5.5"
+    [RETENTION_REQUIRE_REPLICATION]="0.6.3"
 )
 
 _config_prune_removed() {
@@ -1119,6 +1120,8 @@ load_tpm_backup_module() {
 #
 # Validates settings from config/<instance>/vmbackup.conf
 # Applies safe defaults with EXPLICIT logging if settings are missing.
+# A retired setting that is still set (RETENTION_REQUIRE_REPLICATION) is
+# ignored, with one INFO line saying so.
 #################################################################################
 
 validate_operational_settings() {
@@ -1242,6 +1245,18 @@ validate_operational_settings() {
     PROCESS_PRIORITY=10
   else
     log_debug "vmbackup.sh" "validate_operational_settings" "PROCESS_PRIORITY=$PROCESS_PRIORITY (from config)"
+  fi
+
+  #-----------------------------------------------------------------------------
+  # Retired setting: RETENTION_REQUIRE_REPLICATION
+  #-----------------------------------------------------------------------------
+  # Retention never reads replication state, so this setting is no longer a
+  # control. A value still set (left in an older vmbackup.conf, or passed in the
+  # environment; any value, empty included) is ignored: say so once, at INFO.
+  # An ignored setting is not a fault, so it adds no warning and is not counted
+  # as missing.
+  if [[ -n "${RETENTION_REQUIRE_REPLICATION+x}" ]]; then
+    log_info "vmbackup.sh" "validate_operational_settings" "RETENTION_REQUIRE_REPLICATION is no longer used and is ignored — retention never depends on replication; remove it from config/$instance/vmbackup.conf (or the environment)"
   fi
 
   #-----------------------------------------------------------------------------
@@ -1638,6 +1653,9 @@ check_dependencies() {
 #################################################################################
 
 # get_current_month() — defined in vmbackup_integration.sh (policy-aware via get_period_id).
+# Called with a VM name it can return the period of that VM's own rotation
+# policy instead of the default policy's, and signals that with return status
+# 10; its header says when.
 # Legacy monthly-only version removed (M5 — DATETIME_BUGS.md).
 
 # Get VM status (running, shut off, paused, etc)
@@ -1767,6 +1785,21 @@ _log_vm_backup_summary() {
       fi
     fi
     
+    # 147/C1: the domain's UUID, recorded in vm_backups.vm_uuid and, below, in
+    # the fallback chain_health upsert. A backup that reached the engine
+    # (perform_backup set _ENGINE_INVOKED_VM for this VM) records the one value
+    # read from libvirt just before the engine's last attempt
+    # (_ENGINE_INVOKED_UUID), so every row of that backup carries the same
+    # value, whatever libvirt answers afterwards. Any other row, except an
+    # excluded one, reads it from libvirt now. Empty (libvirt did not answer)
+    # is recorded as NULL, meaning unknown.
+    local vm_uuid="" engine_reached=false
+    if [[ -n "${_ENGINE_INVOKED_VM:-}" && "${_ENGINE_INVOKED_VM:-}" == "$vm_name" ]]; then
+      engine_reached=true
+      vm_uuid="${_ENGINE_INVOKED_UUID:-}"
+    elif [[ "$status" != "EXCLUDED" ]]; then
+      vm_uuid=$(lv_domain_uuid "$vm_name" 2>/dev/null) || vm_uuid=""
+    fi
     sqlite_log_vm_backup \
       "$vm_name" \
       "${VM_STATE:-unknown}" \
@@ -1791,7 +1824,8 @@ _log_vm_backup_summary() {
       "${retry_attempt:-0}" \
       "${archived_restore_points:-0}" \
       "$event_type" \
-      "$event_detail"
+      "$event_detail" \
+      "$vm_uuid"
     
     # Update chain_health for successful/failed backups (not excluded)
     # Skip if integration module already handled this via post_backup_hook
@@ -1812,8 +1846,19 @@ _log_vm_backup_summary() {
       # Use actual restore point count (data files), not virsh checkpoint count
       local actual_restore_points
       actual_restore_points=$(get_restore_point_count "$backup_dir" 2>/dev/null || echo 0)
+      # 147/C1: $9 is the UUID chosen above, passed only when this backup
+      # reached the engine (or succeeded): the chain in the folder is then the
+      # one the engine wrote for this domain. Otherwise that chain is not this
+      # backup's and may be another machine's, so $9 is omitted, and the row's
+      # vm_uuid follows sqlite_update_chain_health's rule for a missing $9
+      # (see its header). $8 is empty, so the policy is still inferred from
+      # period_id.
+      local -a _ch_uuid_arg=()
+      if [[ "$engine_reached" == true || "$status" == "SUCCESS" ]]; then
+        _ch_uuid_arg=("$vm_uuid")
+      fi
       sqlite_update_chain_health "$vm_name" "$period_id" "$backup_dir" "$chain_status" \
-        "$actual_restore_points" "$error_type" "$error_msg_chain" 2>/dev/null || true
+        "$actual_restore_points" "$error_type" "$error_msg_chain" "" "${_ch_uuid_arg[@]}" 2>/dev/null || true
     fi
   fi
   
@@ -1894,10 +1939,19 @@ _log_session_summary() {
   
   log_info "vmbackup.sh" "main" "╠══════════════════════════════════════════════════════════════════════════════════════════════════════════╣"
   
+  # Under --dry-run replication is skipped, and the state files a dry run
+  # leaves in place (_invalidate_replication_state_files) still hold the last
+  # real session's result, which the two readers below would print as this
+  # run's. So a dry run says each kind was not run, and reads no state file.
+
   # Local replication summary (require module available + function defined)
   if [[ "${LOCAL_REPLICATION_MODULE_AVAILABLE:-0}" -eq 1 ]] && declare -f get_replication_summary >/dev/null 2>&1; then
     local local_repl_summary
-    local_repl_summary=$(get_replication_summary 2>/dev/null)
+    if is_dry_run; then
+      local_repl_summary="Not run (dry run)"
+    else
+      local_repl_summary=$(get_replication_summary 2>/dev/null)
+    fi
     if [[ -n "$local_repl_summary" ]]; then
       log_info "vmbackup.sh" "main" "║  LOCAL REPLICATION"
       while IFS= read -r line; do
@@ -1913,7 +1967,11 @@ _log_session_summary() {
   # Cloud replication summary (require module available + function defined)
   if [[ "${CLOUD_REPLICATION_MODULE_AVAILABLE:-0}" -eq 1 ]] && declare -f get_cloud_replication_summary >/dev/null 2>&1; then
     local cloud_repl_summary
-    cloud_repl_summary=$(get_cloud_replication_summary 2>/dev/null)
+    if is_dry_run; then
+      cloud_repl_summary="Not run (dry run)"
+    else
+      cloud_repl_summary=$(get_cloud_replication_summary 2>/dev/null)
+    fi
     if [[ -n "$cloud_repl_summary" ]]; then
       log_info "vmbackup.sh" "main" "║  CLOUD REPLICATION"
       while IFS= read -r line; do
@@ -2247,11 +2305,17 @@ remove_orphaned_vm_bitmaps() {
 
 # Backup VM XML configuration
 # Strategy: Export current domain XML to backup directory
-# Keep: First backup of each month + any subsequent backups if config changed
+# Keep: First backup of each period + any subsequent backups if config changed.
+#       The period is the id get_current_month prints for the VM: where that
+#       function returns status 10 (a VM with a vm_overrides.conf entry) it is
+#       the period of the VM's own rotation policy, so such a VM keeps its
+#       first copy once per period of its own policy; otherwise it is the
+#       period of the default policy. "Month" in the names and log lines below
+#       is historical.
 backup_vm_config() {
   local vm_name=$1
   local backup_dir=$2  # Directory for this VM's backups
-  local current_month=$(get_current_month)
+  local current_month=$(get_current_month "$vm_name")
   local config_dir="$backup_dir/config"
   
   mkdir -p "$config_dir"
@@ -2266,11 +2330,11 @@ backup_vm_config() {
     return 1
   fi
   
-  # Check if this is the first of the month
+  # Check if this is the first of the period (see the header for whose period)
   local first_of_month_file="$config_dir/${vm_name}_config_${current_month}_FIRST.xml"
   
   if [[ ! -f "$first_of_month_file" ]]; then
-    # First backup of month - keep it and mark as first
+    # First backup of the period - keep it and mark as first
     cp "$config_file" "$first_of_month_file"
     log_info "vmbackup.sh" "backup_vm_config" "VM config backup: $vm_name (FIRST of month)"
     if declare -f log_file_operation >/dev/null 2>&1; then
@@ -2282,7 +2346,7 @@ backup_vm_config() {
     return 0
   fi
   
-  # Compare with first-of-month backup
+  # Compare with the first-of-period backup
   if ! diff -q "$first_of_month_file" "$config_file" >/dev/null 2>&1; then
     # Config changed - keep this backup too
     log_info "vmbackup.sh" "backup_vm_config" "VM config backup: $vm_name (CHANGED, retained)"
@@ -2788,7 +2852,7 @@ resume_vm() {
 #   CACHED_CHECKPOINT_CHAIN - Full chain string (0-1-2-3...)
 #   CACHED_CHAIN_HEALTHY    - "true" if chain is continuous, "false" if gaps
 #   CACHED_VM_STATE         - VM state (running, shut off, paused)
-#   CACHED_DIR_STATE        - Directory state (clean, stale_metadata, broken_chain, etc)
+#   CACHED_DIR_STATE        - Directory state (clean, stale_metadata, fresh_start, broken_chain, etc)
 #   CACHED_HAS_BACKUP_DATA  - "true" if .data files exist
 #   CACHED_VALIDATION_STATE - Overall state for prepare_backup_directory
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2811,6 +2875,16 @@ reset_validation_cache() {
 # Unified backup state validation - single virsh call, comprehensive output
 # Usage: validate_backup_state <vm_name> <backup_dir>
 # Sets: All CACHED_* global variables
+# States (CACHED_DIR_STATE, copied to CACHED_VALIDATION_STATE): copy_backup,
+#   clean, stale_metadata, fresh_start, broken_chain, missing_backup_data,
+#   incomplete_backup.
+#   fresh_start (154) is the deliberate start of a new chain, not corruption:
+#   QEMU carries a gap-free checkpoint sequence, the folder holds none of the
+#   chain's checkpoint metadata, and _is_fresh_chain_start shows a normal start
+#   (the folder was missing or empty when this run reached the VM, or this run
+#   archived the chain itself; that function has the full rule, the retry's
+#   re-check included). incomplete_backup and copy_backup are tested first and
+#   win. With a gap, or without that proof, the same finding is broken_chain.
 # Returns: 0 if validation passed (backup can proceed), 1 if critical failure
 # Outputs: Detailed validation box to log
 validate_backup_state() {
@@ -2980,6 +3054,8 @@ validate_backup_state() {
   [[ $CACHED_CHECKPOINT_COUNT -gt 0 ]] && qemu_has_checkpoints=true
   
   # Classify directory state with detailed logging
+  # QEMU checkpoints with none of the chain's metadata in the folder, if no
+  # branch above the 154 block matches first, get fresh_start or broken_chain.
   if $has_incomplete_data; then
     CACHED_DIR_STATE="incomplete_backup"
     log_debug "vmbackup.sh" "validate_backup_state" "[Phase 4/5] State: incomplete_backup (partial data files present)"
@@ -2998,8 +3074,20 @@ validate_backup_state() {
     CACHED_DIR_STATE="clean"
     log_debug "vmbackup.sh" "validate_backup_state" "[Phase 4/5] State: clean (no QEMU checkpoints, no metadata, no markers)"
   elif $qemu_has_checkpoints && ! $dir_has_checkpoint_metadata && ! $has_checkpoint_markers; then
-    CACHED_DIR_STATE="broken_chain"
-    log_debug "vmbackup.sh" "validate_backup_state" "[Phase 4/5] State: broken_chain (QEMU checkpoints exist but no backup metadata)"
+    # 154: QEMU still carries a chain's checkpoints and this folder holds none
+    # of its metadata. With a gap-free sequence that is a normal fresh start,
+    # labelled fresh_start, when the folder was missing or empty at the start
+    # of this run, or when this run archived the chain itself
+    # (_is_fresh_chain_start decides, with no catalogue read). Otherwise the
+    # label is broken_chain: the sequence has a gap, or a chain has gone
+    # missing from the folder.
+    if [[ "$CACHED_CHAIN_HEALTHY" == "true" ]] && _is_fresh_chain_start "$vm_name" "$backup_dir"; then
+      CACHED_DIR_STATE="fresh_start"
+      log_debug "vmbackup.sh" "validate_backup_state" "[Phase 4/5] State: fresh_start (QEMU checkpoints of the chain the VM has left, no chain in this folder)"
+    else
+      CACHED_DIR_STATE="broken_chain"
+      log_debug "vmbackup.sh" "validate_backup_state" "[Phase 4/5] State: broken_chain (QEMU checkpoints exist but no backup metadata)"
+    fi
   elif ! $qemu_has_checkpoints && ($dir_has_checkpoint_metadata || $has_checkpoint_markers); then
     CACHED_DIR_STATE="stale_metadata"
     log_debug "vmbackup.sh" "validate_backup_state" "[Phase 4/5] State: stale_metadata (backup metadata exists but QEMU checkpoints missing)"
@@ -3012,6 +3100,7 @@ validate_backup_state() {
   fi
   
   # Check for QEMU checkpoint chain corruption (overrides above classification)
+  # It never overrides fresh_start, which is given to a gap-free sequence only.
   if $qemu_has_checkpoints && [[ "$CACHED_CHAIN_HEALTHY" == "false" ]]; then
     local prev_state="$CACHED_DIR_STATE"
     CACHED_DIR_STATE="broken_chain"
@@ -3042,6 +3131,8 @@ validate_backup_state() {
   if [[ "$CACHED_DIR_STATE" == "copy_backup" ]]; then
     result_status="ARCHIVE"
     result_type="FULL (archiving copy backup first)"
+  elif [[ "$CACHED_DIR_STATE" == "fresh_start" ]]; then
+    result_type="FULL (fresh start)"
   elif [[ "$CACHED_DIR_STATE" != "clean" ]]; then
     result_status="RECOVERY"
     result_type="FULL (cleanup required)"
@@ -3113,6 +3204,91 @@ get_cached_has_backup_data() {
   echo "${CACHED_HAS_BACKUP_DATA:-false}"
 }
 
+# 154: is "QEMU carries a gap-free checkpoint sequence and the folder holds no
+# chain" a normal fresh start? The state check calls this for that one state
+# only. It reads no catalogue: its inputs are the folder, the VM's lock file
+# and what this run has itself recorded.
+#   (a) This run archived the VM's chain out of this folder itself: the
+#       archiver's record names an archive of this folder that holds a full
+#       or copy backup.
+#   (b) The folder was missing, or held no entry at all, when this run
+#       started for the VM.
+# Before any backup attempt of the run, (a) or (b) makes it a normal start,
+# whatever ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION says. Once the engine
+# has run for this VM in this run (an attempt failed and this is the retry's
+# re-check), only (a) does, and not when the setting is warn or no: with
+# those two values the retry keeps the handling it always had.
+# Args: <vm_name> <backup_dir>
+# Returns: 0 = normal fresh start, 1 = not shown to be one
+_is_fresh_chain_start() {
+  local vm_name="$1"
+  local backup_dir="$2"
+
+  # (a) this run's own archive of this folder's chain
+  local archived_chain=false
+  if [[ "${_ARCHIVE_CHAIN_ARCHIVED:-false}" == "true" && "${_ARCHIVE_PATH:-}" == "$backup_dir"/.archives/* ]] \
+     && find "$_ARCHIVE_PATH" -maxdepth 1 \( -name "*.full.data" -o -name "*.copy.data" \) -print -quit 2>/dev/null | grep -q .; then
+    archived_chain=true
+  fi
+
+  # After a failed attempt: perform_backup has recorded an engine run for this VM
+  if [[ -n "${_ENGINE_INVOKED_VM:-}" && "$_ENGINE_INVOKED_VM" == "$vm_name" ]]; then
+    [[ "$archived_chain" == "true" ]] || return 1
+    if [[ "$ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION" == "warn" || "$ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION" == "no" ]]; then
+      return 1
+    fi
+    return 0
+  fi
+
+  [[ "$archived_chain" == "true" ]] && return 0
+
+  # (b) the folder when the run started; two entry names are enough to tell
+  local entries=""
+  entries=$(find "$backup_dir/" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null | head -n 2)
+
+  # A dry run creates, archives and cleans nothing before this check: the
+  # folder is still as the run found it.
+  if is_dry_run; then
+    [[ -z "$entries" ]]
+    return
+  fi
+
+  # In a real run the test follows what backup_vm did to the folder, so it is
+  # chosen by the VM state backup_vm read and acted on, not by the state
+  # check's later reading: the VM can be started or shut down in between.
+  # backup_vm's locals vm_status and cleanup_count are visible here because
+  # backup_vm is further up the call stack: it calls validate_backup_state,
+  # directly or through perform_backup, and that calls this function.
+
+  # Shut-off VM: backup_vm's CHANGE DETECTED branch looked before its archive
+  # and the cleanup that follows, and noted the folder if it held nothing.
+  if [[ "${vm_status:-}" == "shut off" ]]; then
+    [[ -n "${_FRESH_START_EMPTY_DIR:-}" && "$_FRESH_START_EMPTY_DIR" == "$backup_dir" ]]
+    return
+  fi
+
+  # Any other VM state: by now backup_vm has created the folder, written
+  # .agent-status into it for a running VM, and removed stale logs and partial
+  # files from it, counting them in cleanup_count. A folder it had to clean
+  # was not empty; without a count that cleanup never ran: nothing is shown.
+  [[ "${cleanup_count:-}" == "0" ]] || return 1
+  [[ -z "$entries" ]] && return 0
+  [[ "$entries" == ".agent-status" ]] || return 1
+
+  # Only the status file: written into an empty folder by this run, or left
+  # by an earlier one? This run took the VM's lock before it created anything
+  # in the folder, and rewriting an existing file does not change the folder's
+  # own modification time. If the lock file is newer than the folder, the
+  # folder already held the status file: it was not empty.
+  local lock_file=""
+  lock_file=$(vm_lock_file "$vm_name" 2>/dev/null) || return 1
+  [[ -f "$lock_file" ]] || return 1
+  if [[ -n "$(find "$lock_file" -maxdepth 0 -newer "$backup_dir/" -print 2>/dev/null)" ]]; then
+    return 1
+  fi
+  return 0
+}
+
 # Determine backup level (full vs auto/incremental) based on day-of-month strategy
 # Now uses cached validation data instead of making separate virsh calls
 determine_backup_level() {
@@ -3166,8 +3342,14 @@ determine_backup_level() {
         echo "auto"
         return 0
       else
-        log_warn "vmbackup.sh" "determine_backup_level" \
-          "Day $day_of_month: checkpoint state=$cached_state chain_healthy=$cached_chain, forcing FULL backup"
+        if [[ "$cached_state" == "fresh_start" ]]; then
+          # 154: nothing is compromised in a fresh start: INFO here, not the WARN below
+          log_info "vmbackup.sh" "determine_backup_level" \
+            "Day $day_of_month: fresh start for $vm_name (no chain in its backup folder yet), using FULL backup"
+        else
+          log_warn "vmbackup.sh" "determine_backup_level" \
+            "Day $day_of_month: checkpoint state=$cached_state chain_healthy=$cached_chain, forcing FULL backup"
+        fi
         echo "full"
         return 0
       fi
@@ -3503,8 +3685,26 @@ prepare_backup_directory() {
     stale_metadata)
       # CRITICAL: Stale metadata blocks virtnbdbackup from starting FULL backups
       # Respect ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION setting
-      log_error "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] STALE CHECKPOINT DETECTED (invalid .cpt content or missing QEMU checkpoints)"
-      
+      # OBS-27: a VM restored in place, or rebuilt, has no QEMU checkpoints, so
+      # its first backup after the restore lands here. Under "yes", when QEMU
+      # has no checkpoints for this VM and the catalogue shows a finished, real
+      # restore of it that ended after its last backup, that is expected: a
+      # WARN says so. Every other case keeps the ERROR; what follows is as
+      # before ("warn" and "no" still refuse the backup).
+      local _restored_at="" _last_backup_ts=""
+      if [[ "$ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION" == "yes" \
+            && "${CACHED_VM_NAME:-}" == "$vm_name" && "${CACHED_CHECKPOINT_COUNT:-}" == "0" ]] \
+         && declare -f sqlite_query_restore_after >/dev/null 2>&1 && sqlite_is_available; then
+        _last_backup_ts=$(get_last_backup_timestamp "$vm_name")
+        [[ "$_last_backup_ts" =~ ^[1-9][0-9]*$ ]] \
+          && _restored_at=$(sqlite_query_restore_after "$vm_name" "$_last_backup_ts" 2>/dev/null)
+      fi
+      if [[ -n "$_restored_at" ]]; then
+        log_warn "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Missing QEMU checkpoints are expected on the first backup after the restore of $(date -d "$_restored_at UTC" '+%Y-%m-%d %H:%M:%S %Z' 2>/dev/null || printf '%s UTC' "$_restored_at"): starting a new chain"
+      else
+        log_error "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] STALE CHECKPOINT DETECTED (invalid .cpt content or missing QEMU checkpoints)"
+      fi
+
       if [[ "$ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION" == "no" ]]; then
         # NO MODE: Fail immediately without remediation info
         log_error "vmbackup.sh" "prepare_backup_directory" "Auto-recovery is DISABLED (ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION=no)"
@@ -3600,8 +3800,93 @@ prepare_backup_directory() {
       return 0
       ;;
       
+    fresh_start)
+      # 154: a deliberate fresh start, not corruption. QEMU still carries the
+      # checkpoints of the chain the VM has left and this folder holds no chain
+      # (the state check and _is_fresh_chain_start say when that is a normal
+      # start). ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION is not read here:
+      # nothing is broken. The cleanup is the one the broken_chain arm below
+      # does once that setting allows it; change the two together.
+      log_info "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Starting a new chain for VM: $vm_name - clearing the QEMU checkpoints and bitmaps of the chain it has left, then taking a FULL backup"
+      if is_dry_run; then
+        log_info "vmbackup.sh" "prepare_backup_directory" "[DRY-RUN] would delete the previous chain's QEMU checkpoints + bitmaps and clean the directory for VM: $vm_name"
+        return 0
+      fi
+
+      # Guard, as in the stale_metadata, broken_chain and incomplete_backup arms:
+      # a fresh start's folder holds no chain, but should a full or copy backup
+      # lie here after all, archive it before the cleanup below deletes it
+      local has_valid_chain=false
+      if find "$backup_dir" -maxdepth 1 \( -name "*.full.data" -o -name "*.copy.data" \) -print -quit 2>/dev/null | grep -q .; then
+        has_valid_chain=true
+      fi
+
+      if [[ "$has_valid_chain" == "true" ]]; then
+        log_info "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Valid backup chain detected - archiving before cleanup"
+        if archive_existing_checkpoint_chain "$vm_name" "$backup_dir"; then
+          log_info "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Previous chain archived successfully"
+        else
+          _fail_chain_archive "$vm_name" "$backup_dir" "checkpoint chain"
+          return 1
+        fi
+      else
+        log_debug "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] No valid backup chain to archive"
+      fi
+
+      local cleanup_count=0
+
+      # Delete ALL QEMU checkpoints for this VM
+      local checkpoints
+      mapfile -t checkpoints < <(lv_checkpoint_list_virtnbd "$vm_name")
+      if [[ ${#checkpoints[@]} -gt 0 ]]; then
+        for cp in "${checkpoints[@]}"; do
+          if lv_checkpoint_delete_metadata "$vm_name" "$cp"; then
+            log_info "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Deleted QEMU checkpoint of the previous chain: $cp"
+            ((cleanup_count++))
+          fi
+        done
+      fi
+
+      # Remove stale dirty bitmaps from qcow2 disk images (P4-1 fix)
+      remove_stale_qemu_bitmaps "$vm_name"
+
+      # Clean backup directory completely to start fresh
+      if [[ -d "$backup_dir/checkpoints" ]]; then
+        log_debug "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Deleted: checkpoints/"
+        rm -rf "$backup_dir/checkpoints"
+        ((cleanup_count++))
+      fi
+
+      for pattern in "*.cpt" "*.virtnbdbackup.*.qcow.json" "vmconfig.virtnbdbackup.*.xml" "*.data" "*.data.chksum" "backup.*.log"; do
+        for file in "$backup_dir"/$pattern; do
+          if [[ -f "$file" ]]; then
+            log_debug "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] Deleted: $(basename "$file")"
+            rm -f "$file"
+            ((cleanup_count++))
+          fi
+        done
+      done
+
+      log_info "vmbackup.sh" "prepare_backup_directory" \
+        "[Cleanup 2/2] Fresh start cleanup complete: $cleanup_count items removed"
+      if declare -f log_file_operation >/dev/null 2>&1; then
+        log_file_operation "delete" "$vm_name" "$backup_dir" "" \
+          "directory" "Fresh start cleanup: $cleanup_count items removed" \
+          "prepare_backup_directory" "true"
+      fi
+      return 0
+      ;;
+
     broken_chain)
       # Checkpoint chain is inconsistent - respect ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION setting
+      # Two causes reach this arm (a deliberate fresh start has its own arm, above):
+      #   - the QEMU checkpoint sequence has a gap;
+      #   - the sequence is gap-free, but this folder holds none of the chain's
+      #     metadata and _is_fresh_chain_start did not show a normal start: a
+      #     chain has gone missing from a folder that still holds something, or
+      #     this is the retry's re-check (see that function).
+      # The ERROR lines below speak of gaps in both cases: their words are
+      # product output and stay as they are.
       log_error "vmbackup.sh" "prepare_backup_directory" "[Cleanup 2/2] BROKEN CHECKPOINT CHAIN (gaps in sequence detected)"
       
       if [[ "$ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION" == "no" ]]; then
@@ -3839,7 +4124,7 @@ prepare_backup_directory() {
       
     *)
       log_error "vmbackup.sh" "prepare_backup_directory" \
-        "CRITICAL: Unknown/invalid checkpoint validation state: '$validation_state' (expected: copy_backup, clean, stale_metadata, broken_chain, missing_backup_data, incomplete_backup)"
+        "CRITICAL: Unknown/invalid checkpoint validation state: '$validation_state' (expected: copy_backup, clean, stale_metadata, fresh_start, broken_chain, missing_backup_data, incomplete_backup)"
       return 1
       ;;
   esac
@@ -3915,6 +4200,14 @@ perform_backup() {
       "Checkpoint state compromised ($validation_state) - forcing FULL backup for VM: $vm_name"
     backup_type="full"
   fi
+  # 154: a fresh start (see validate_backup_state) has no chain to continue
+  # either. determine_backup_level already answers "full" for it on its
+  # ordinary path; this is the same second guarantee the block above gives the
+  # compromised states, whatever level came back. Nothing is compromised here:
+  # no warning.
+  if [[ "$validation_state" == "fresh_start" ]]; then
+    backup_type="full"
+  fi
   
   log_info "vmbackup.sh" "perform_backup" "Starting $backup_type backup for VM: $vm_name (attempt 1/$((MAX_RETRIES + 1)))"
   
@@ -3959,6 +4252,19 @@ perform_backup() {
       priority_wrapper="$priority_wrapper nice -n $PROCESS_PRIORITY"
     fi
     
+    # 147/C1: from here the engine runs for this VM's backup (on a retry, even
+    # when the re-run of prepare_backup_directory failed), so the chain in its
+    # folder becomes the one the engine continues or starts for this domain.
+    # The domain's UUID is therefore read here, once per engine attempt and
+    # before _BACKUP_IN_PROGRESS is set. The last attempt's value is what this
+    # backup's rows record: its vm_backups row (_log_vm_backup_summary) and
+    # the chain_health row written after the engine ran (post_backup_hook, the
+    # _log_vm_backup_summary fallback, or the signal path's
+    # _log_interrupted_chain, whose 147/C1 lines reuse this value instead of
+    # asking virsh again). An empty value (libvirt did not answer) is recorded
+    # as NULL, unknown. backup_vm clears both for each VM.
+    _ENGINE_INVOKED_UUID=$(lv_domain_uuid "$vm_name" 2>/dev/null) || _ENGINE_INVOKED_UUID=""
+    _ENGINE_INVOKED_VM="$vm_name"
     # UNI-014 M1: exec via array (no `bash -c "$virtnbd_cmd"`). Priority
     # wrapper is unquoted on purpose so its words split into argv.
     if [[ -n "$priority_wrapper" ]]; then
@@ -4209,8 +4515,12 @@ perform_backup() {
         # STEP 4: Re-determine backup type based on fresh state
         local new_backup_type=$(determine_backup_level "$vm_name" "$requested_backup_type")
         
-        # Force FULL if state is compromised
-        if [[ "$validation_state" != "clean" ]]; then
+        # Force FULL for a fresh start, and if state is compromised
+        if [[ "$validation_state" == "fresh_start" ]]; then
+          # 154: this run archived the chain itself and the retry starts over
+          # with a FULL backup. Nothing is compromised, so no warning.
+          new_backup_type="full"
+        elif [[ "$validation_state" != "clean" ]]; then
           log_warn "vmbackup.sh" "perform_backup" "[Retry Self-Healing] State compromised ($validation_state) - forcing FULL backup"
           new_backup_type="full"
         fi
@@ -4675,6 +4985,15 @@ declare -gA _ARCHIVED_VMS_THIS_SESSION=()
 # Backup operation tracking (set by perform_backup, read by _log_interrupted_chain)
 # Prevents marking chains as broken when interrupted during pre-backup phases (fstrim, validation, etc.)
 _BACKUP_IN_PROGRESS="false"          # Is perform_backup actively running virtnbdbackup?
+# 147/C1: the VM whose backup has invoked the engine in this session, and that
+# domain's UUID as libvirt reported it just before the engine's last attempt
+# (both set by perform_backup before each engine run, cleared by backup_vm for
+# each VM). Every row that a backup which reached the engine writes carries
+# that one UUID. A failed backup of any other VM failed before the engine: the
+# chain in its folder is not its own, so its chain_health write passes no UUID
+# (post_backup_hook, _log_vm_backup_summary).
+_ENGINE_INVOKED_VM=""
+_ENGINE_INVOKED_UUID=""
 
 # Policy change tracking (set by detect_policy_change, read by logging functions)
 _POLICY_CHANGE_DETECTED="false"      # Was a policy change detected?
@@ -4739,6 +5058,84 @@ detect_policy_change() {
   return 1
 }
 
+# 144/N1: record a flip TO rotation policy never in the catalogue.
+# backup_vm returns from both never-exclusion branches before
+# detect_policy_change runs, so the flip is recorded here: one config_events
+# row (event_type policy_change, the fields detect_policy_change writes) per
+# TRANSITION as THIS config instance sees it, not per run -- only when the
+# VM's previous policy (sqlite_get_last_rotation_policy, as
+# detect_policy_change reads it) is set and not never, and the VM's latest
+# earlier run of THIS config instance (sqlite_get_last_run_rotation_policy)
+# exists and was not already under never. An instance with no earlier run of
+# the VM (another instance sharing the catalogue backs it up, or this
+# instance meets it for the first time) saw no flip and records nothing. A
+# real run records only once its own excluded vm_backups row is written, so
+# a run without a session, or whose row could not be written, leaves the
+# transition to the next run; a dry run writes nothing and logs what it
+# would record.
+# Observability only: sets no _POLICY_CHANGE_* state, logs nothing above
+# INFO, never fails the run.
+# Parameters: $1 = vm_name, $2 = the VM's rotation policy
+# Returns: 0 always
+_record_policy_change_to_never() {
+  local vm_name="$1"
+  local current_policy="$2"
+  [[ "$current_policy" == "never" ]] || return 0
+  sqlite_is_available 2>/dev/null || return 0
+
+  local in_dry_run=false
+  local session_id=""
+  if is_dry_run; then
+    in_dry_run=true
+  else
+    # No catalogue session: this run writes no excluded row either, so the
+    # transition is left to a later run that has one.
+    session_id="${SQLITE_CURRENT_SESSION_ID:-}"
+    [[ -n "$session_id" ]] || return 0
+  fi
+
+  # First of two read-only queries, "<own>|<found>|<policy>": own=1 once
+  # this run's excluded row is written; found=1 when this instance has an
+  # earlier run of the VM, policy = that run's rotation policy ('' when it
+  # recorded none).
+  local last_run=""
+  last_run=$(sqlite_get_last_run_rotation_policy "$vm_name" \
+    "${CONFIG_INSTANCE:-default}" "$session_id" 2>/dev/null) || return 0
+  [[ "$last_run" == [01]'|'[01]'|'* ]] || return 0
+  local own="${last_run:0:1}"
+  local last_run_found="${last_run:2:1}"
+  local last_policy="${last_run:4}"
+  [[ "$in_dry_run" == true || "$own" == "1" ]] || return 0
+  # ABSENT: this instance has no earlier run of the VM, so it saw no flip.
+  [[ "$last_run_found" == "1" ]] || return 0
+  # Already excluded as never on its last run: steady state, not a transition.
+  # (A last run that recorded no policy still counts as not never.)
+  [[ "$last_policy" == "never" ]] && return 0
+
+  local previous_policy=""
+  previous_policy=$(sqlite_get_last_rotation_policy "$vm_name" 2>/dev/null) || return 0
+  # No successful backup = no history, as detect_policy_change treats it.
+  [[ -n "$previous_policy" && "$previous_policy" != "never" ]] || return 0
+
+  if [[ "$in_dry_run" == true ]]; then
+    log_info "vmbackup.sh" "_record_policy_change_to_never" \
+      "[DRY-RUN] Policy change detected for $vm_name: $previous_policy → never (would record policy_change in the catalogue)"
+    return 0
+  fi
+
+  log_info "vmbackup.sh" "_record_policy_change_to_never" \
+    "Policy change detected for $vm_name: $previous_policy → never (VM now excluded from backup)"
+  if declare -f log_config_event &>/dev/null; then
+    if ! log_config_event "policy_change" "" "$vm_name" "rotation_policy" \
+        "never" "$previous_policy" "$vm_name" "detect_policy_change" \
+        "VM now excluded from backup by rotation policy never"; then
+      log_debug "vmbackup.sh" "_record_policy_change_to_never" \
+        "Could not record policy_change for $vm_name in the catalogue"
+    fi
+  fi
+  return 0
+}
+
 # B4/CLEAN-01: output channels for the shared chain-archival mover, read by the
 # caller immediately after _archive_chain_files returns.
 declare -gA _ARCHIVE_LAST_COUNTS=()
@@ -4752,7 +5149,8 @@ declare -g  _ARCHIVE_LAST_PATH=""
 # the two output channels above: NO session globals, NO SQLite, NO INT-15 (each
 # caller owns its own bookkeeping). Used by BOTH archive_existing_checkpoint_chain
 # (in-backup path) and archive_active_chains (retention period-boundary path) so the
-# two can never drift apart again (B4/CLEAN-01 Q1).
+# two can never drift apart again (B4/CLEAN-01 Q1). The retention module keeps a copy
+# of the names it moves, for its stranded-accumulate pass (see the class list below).
 # Output: stdout = chain-archive path (empty if nothing moved); _ARCHIVE_LAST_TOTAL
 #         = total artefacts moved/copied; _ARCHIVE_LAST_COUNTS = per-class counts.
 # Returns: 0 = >=1 artefact archived; 1 = mkdir failure; 2 = nothing to move (no
@@ -4788,6 +5186,10 @@ _archive_chain_files() {
     done < <(find "$period_dir" -maxdepth 1 "$@" 2>/dev/null)
     _ARCHIVE_LAST_COUNTS[$key]=$n
   }
+  # COPY: modules/retention_module.sh lists these file classes and the directories
+  # below as a stranded accumulate chain (copilot/146): _stranded_list_flat_other holds
+  # every class but the *.data ones, and the three directories; _stranded_live_chain_test
+  # finds the *.data files; _sd_classify (155) lists them all. Change them together.
   _acf_move metadata  -type f -name "virtnbdbackup.*.xml"
   _acf_move vmconfig  -type f -name "vmconfig.virtnbdbackup.*.xml"
   _acf_move full      -type f \( -name "*.full.data" -o -name "*.copy.data" \)
@@ -4829,6 +5231,34 @@ _archive_chain_files() {
   return 0
 }
 
+# _chain_dir_restore_point_count <chain_dir>  (147 / C1)
+# The restore points a chain directory holds, counted as vmrestore's listing
+# counts them (vmrestore.sh detect_backup_type + show_restore_points; change
+# the two together):
+#   - an incremental chain (a *.inc.virtnbdbackup.*.data file directly in it)
+#     has one per checkpoints/virtnbdbackup.*.xml file;
+#   - otherwise, a full or copy chain (a *.full.data or *.copy.data file) has 1;
+#   - anything else has 0.
+# Read-only. Prints the count.
+_chain_dir_restore_point_count() {
+  local dir="$1" f="" n=0 has_inc=false has_full=false has_copy=false
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      *.inc.virtnbdbackup.*.data) has_inc=true ;;
+      *.full.data) has_full=true ;;
+      *.copy.data) has_copy=true ;;
+    esac
+  done < <(find "$dir" -maxdepth 1 -type f -name '*.data' -print0 2>/dev/null)
+  if [[ "$has_inc" == true ]]; then
+    while IFS= read -r -d '' f; do
+      [[ -f "$f" ]] && n=$((n + 1))
+    done < <(find "$dir/checkpoints" -maxdepth 1 -name 'virtnbdbackup.*.xml' -print0 2>/dev/null)
+  elif [[ "$has_full" == true || "$has_copy" == true ]]; then
+    n=1
+  fi
+  printf '%s\n' "$n"
+}
+
 archive_existing_checkpoint_chain() {
   local vm_name=$1
   local backup_dir=$2
@@ -4852,9 +5282,8 @@ archive_existing_checkpoint_chain() {
     return 0
   fi
   
-  # Count restore points BEFORE archiving (for session logging)
-  local restore_point_count
-  restore_point_count=$(find "$backup_dir" -maxdepth 1 -name "virtnbdbackup.*.xml" -type f 2>/dev/null | wc -l)
+  # 147/C1: the archived chain's restore points are counted after the move,
+  # from the archive directory's own files (see below).
   
   # B4/CLEAN-01: relocate the chain's artefacts into the canonical
   # .archives/chain-<date>[.N]/ layout via the shared mover (one routine shared
@@ -4874,6 +5303,14 @@ archive_existing_checkpoint_chain() {
   local total_archived=${_ARCHIVE_LAST_TOTAL:-0}
   log_info "vmbackup.sh" "archive_existing_checkpoint_chain" \
     "Archived chain for VM $vm_name: $total_archived files to $chain_archive"
+
+  # 147/C1: the archived chain's restore points, counted from its own files in
+  # the archive directory as vmrestore's listing counts them (see
+  # _chain_dir_restore_point_count): one per checkpoint of an incremental
+  # chain, 1 for a full or copy chain. Feeds the chain_archived record's
+  # checkpoint_count and vm_backups.archived_restore_points.
+  local restore_point_count
+  restore_point_count=$(_chain_dir_restore_point_count "$chain_archive")
 
   # Log chain archive as a file operation (summary-level, not per-file)
   if declare -f log_file_operation >/dev/null 2>&1; then
@@ -4902,7 +5339,7 @@ archive_existing_checkpoint_chain() {
   log_debug "vmbackup.sh" "archive_existing_checkpoint_chain" \
     "Set archive tracking: chain_archived=true, restore_points=$restore_point_count, path=$chain_archive"
   
-  # G6/G7: Log archive to SQLite chain_health + chain_events audit trail
+  # G6/G7: Log archive to SQLite: chain_events audit trail entry, then chain_health
   if declare -f sqlite_archive_chain >/dev/null 2>&1; then
     # Derive period_id via get_period_id when available (handles accumulate correctly).
     # Fallback to the period-directory NAME for non-integration deployments.
@@ -4918,21 +5355,40 @@ archive_existing_checkpoint_chain() {
     local archive_size
     archive_size=$(_du_bytes "$chain_archive")
     
+    # 147/C1: the chain_archived event is written BEFORE sqlite_archive_chain
+    # (below) marks this VM-and-period chain_health row 'archived': the event
+    # copies the archived chain's health from that row as it stands, which
+    # the archive and the incoming chain's first write then replace. As
+    # before, the event is written whether or not sqlite_archive_chain
+    # succeeds. The chain's machine comes from its own stored domain XML in
+    # the archive directory (lv_chain_recorded_uuid), never from virsh: when a
+    # VM was recreated under the same name, the domain libvirt reports now is
+    # the new machine, while the chain being archived may be the old one's.
+    # Empty means unknown and is recorded as NULL. sqlite_log_chain_archived's
+    # header says when the health is copied and what every other column
+    # holds.
+    if declare -f sqlite_log_chain_archived >/dev/null 2>&1; then
+      # The reason, like the trigger, says policy_change only when a policy
+      # change was detected. The flag reads "false" otherwise, which is not
+      # empty, so it is compared with "true", never tested for being set.
+      local archive_trigger="archive_existing_checkpoint_chain" archive_reason=""
+      if [[ "${_POLICY_CHANGE_DETECTED:-false}" == "true" ]]; then
+        archive_trigger="policy_change"
+        archive_reason="policy_change"
+      fi
+      local archived_chain_uuid
+      archived_chain_uuid=$(lv_chain_recorded_uuid "$chain_archive" 2>/dev/null) || archived_chain_uuid=""
+      sqlite_log_chain_archived "$vm_name" "$archive_chain_id" \
+        "$archive_period_id" "$backup_dir" "$chain_archive" \
+        "$restore_point_count" "$archive_size" \
+        "$archive_reason" "$archive_trigger" \
+        "$archived_chain_uuid" 2>/dev/null || true
+    fi
+
     sqlite_archive_chain "$vm_name" "$archive_period_id" "$archive_chain_id" \
       "$chain_archive" "$archive_size"
     log_debug "vmbackup.sh" "archive_existing_checkpoint_chain" \
       "Logged archive to SQLite: $vm_name/$archive_period_id/$archive_chain_id"
-    
-    # Write chain_events audit trail entry
-    if declare -f sqlite_log_chain_event >/dev/null 2>&1; then
-      local archive_trigger="archive_existing_checkpoint_chain"
-      [[ "${_POLICY_CHANGE_DETECTED:-false}" == "true" ]] && archive_trigger="policy_change"
-      sqlite_log_chain_event "chain_archived" "$vm_name" "$archive_chain_id" \
-        "$archive_period_id" "$backup_dir" "$chain_archive" \
-        "$restore_point_count" "$archive_size" \
-        "${_POLICY_CHANGE_DETECTED:+policy_change}" "$archive_trigger" \
-        "" "" "" "" "" 2>/dev/null || true
-    fi
   fi
   
   return 0
@@ -4946,6 +5402,9 @@ backup_vm() {
   
   # Reset error tracking for this VM
   reset_error_tracking
+  # 147/C1: no engine invoked yet for this VM's backup (see _ENGINE_INVOKED_VM)
+  _ENGINE_INVOKED_VM=""
+  _ENGINE_INVOKED_UUID=""
   
   # Track backup metrics for summary
   local backup_start_time=$(date '+%Y-%m-%d %H:%M:%S')
@@ -4965,14 +5424,18 @@ backup_vm() {
   #############################################################################
   # VM-First Integration: Pre-backup hook
   # Handles: period boundary detection, chain archiving, exclusion check
-  # In dry-run mode: only check exclusion, skip chain archiving
+  # In dry-run mode: check exclusion (and, for a never VM, read the catalogue
+  # to preview a policy_change record), skip chain archiving
   #############################################################################
   if is_dry_run; then
-    # In dry-run, only evaluate exclusion policy — don't archive chains
+    # In dry-run, evaluate exclusion policy (a never VM also reads the
+    # catalogue to preview a policy_change record) — don't archive chains
     local _dr_policy
     _dr_policy=$(get_vm_rotation_policy "$vm_name" 2>/dev/null || echo "")
     if [[ "$_dr_policy" == "never" ]]; then
       log_info "vmbackup.sh" "backup_vm" "[DRY-RUN] VM $vm_name would be EXCLUDED (policy=never)"
+      # 144/N1: report (never write) a flip to never the catalogue would record
+      _record_policy_change_to_never "$vm_name" "$_dr_policy"
       VM_BACKUP_RESULTS+=("$vm_name|EXCLUDED|n/a|00:00:00|0|N/A||$_dr_policy")
       # Bug 2 fix: run retention + stub cleanup for excluded VMs (DRY_RUN-aware via wrapper)
       declare -f run_retention_for_unbacked_vm >/dev/null 2>&1 && \
@@ -4993,6 +5456,9 @@ backup_vm() {
       _log_vm_backup_summary "$vm_name" "$backup_start_time" "$backup_start_epoch" \
         "EXCLUDED" "n/a" "0" "0" "" "0" "$vm_policy" "" \
         "vm_excluded" "excluded by rotation policy (policy=$vm_policy)" "0" "0"
+      # 144/N1: record a flip to never -- AFTER the excluded row above is
+      # written: the recorder checks for it and otherwise leaves it to a later run.
+      _record_policy_change_to_never "$vm_name" "$vm_policy"
       # Bug 2 fix: run retention + stub cleanup for excluded VMs
       declare -f run_retention_for_unbacked_vm >/dev/null 2>&1 && \
         run_retention_for_unbacked_vm "$vm_name" "excluded"
@@ -5193,6 +5659,14 @@ backup_vm() {
       # DISK CHANGES DETECTED on offline VM
       log_warn "vmbackup.sh" "backup_vm" "CHANGE DETECTED: Offline VM $vm_name disks modified since last backup"
       log_info "vmbackup.sh" "backup_vm" "ACTION PLAN: 1) Archive existing chain (if any), 2) Clear virsh checkpoints, 3) Create fresh full (copy) backup"
+      # 154: note, before the archive below and the cleanup after it remove
+      # anything, whether this folder holds nothing at all (or is missing). The
+      # state check then tells a folder that was empty when the run started
+      # from one that only this run emptied (_is_fresh_chain_start).
+      _FRESH_START_EMPTY_DIR=""
+      if [[ -z "$(find "$backup_dir/" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]]; then
+        _FRESH_START_EMPTY_DIR="$backup_dir"
+      fi
       
       # Check if there's an existing checkpoint chain to archive
       if find "$backup_dir" -maxdepth 1 \( -name "virtnbdbackup.*.xml" -o -name "*.full.data" -o -name "*.inc.virtnbdbackup.*.data" -o -name "*.copy.data" -o -name "vmconfig.copy.xml" \) -print -quit 2>/dev/null | grep -q .; then
@@ -5205,10 +5679,15 @@ backup_vm() {
         elif archive_existing_checkpoint_chain "$vm_name" "$backup_dir"; then
           log_info "vmbackup.sh" "backup_vm" "Successfully archived checkpoint chain for VM: $vm_name ($_ARCHIVE_RESTORE_POINTS restore points)"
           
-          # NOTE: virsh checkpoints persist in qcow2 and cannot be deleted while VM is offline.
-          # These orphan checkpoints will be automatically detected and cleaned up when the VM
-          # comes back online via the orphan handling in backup_vm() (lines 4269-4298).
+          # NOTE: what stays behind while the VM is offline is the old chain's dirty bitmaps
+          # in the qcow2 images: remove_stale_qemu_bitmaps skips a VM that is not running
+          # or paused. The checkpoints themselves (libvirt's metadata) are not left for
+          # the VM's return: when the state check below finds a fresh start,
+          # prepare_backup_directory's fresh_start arm deletes them in this same run,
+          # whatever ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION says; a run it classes
+          # as a broken chain instead is handled under that setting.
           # The copy-mode backup proceeds without needing checkpoint deletion.
+          # (The log line below keeps its older wording: it is product output.)
           log_info "vmbackup.sh" "backup_vm" "Note: virsh checkpoints persist in qcow2 (VM offline) - will be cleaned when VM restarts"
         else
           log_error "vmbackup.sh" "backup_vm" "Failed to archive checkpoint chain for VM: $vm_name"
@@ -5227,23 +5706,31 @@ backup_vm() {
   
   # CRITICAL: Clean backup directory state files before backup
   # This must happen BEFORE checkpoint health check, which depends on clean state
-  # virtnbdbackup requires empty directory - remove only old log/state files, preserve checkpoints
+  # virtnbdbackup refuses a full/copy backup into a directory already holding one - see the two strategies below
   
   # Only clean if directory exists (backup was done before)
   if [[ -d "$backup_dir" ]]; then
     # CRITICAL: Different cleanup strategy for offline vs online VMs
-    # Offline VMs: Clean everything for fresh full backup (old chain was already archived)
+    # Offline VMs: Clean all but period folders and dot-entries for fresh full backup (old chain was already archived)
     # Online VMs: Clean only old logs - PRESERVE backup data and checkpoints for incremental backups
     if is_dry_run; then
       log_info "vmbackup.sh" "backup_vm" "[DRY-RUN] would clean backup directory before backup (status=$vm_status) — skipping"
     elif [[ "$vm_status" == "shut off" ]]; then
-      # OFFLINE VM: Clean everything for fresh full backup
+      # OFFLINE VM: Clean all but period folders (left for the leftover-folder rules) and dot-entries for fresh full backup
       # Note: If checkpoint chain existed, it was already archived above before we get here
       log_info "vmbackup.sh" "backup_vm" "Offline VM - cleaning backup directory for fresh full backup"
       
       # Validate backup_dir before using rm -rf to prevent filesystem destruction
       if [[ -n "$backup_dir" && "$backup_dir" == "$BACKUP_PATH"* && -d "$backup_dir" ]]; then
-        rm -rf "$backup_dir"/*
+        local _offline_entry
+        for _offline_entry in "$backup_dir"/*; do
+          [[ -e "$_offline_entry" || -L "$_offline_entry" ]] || continue
+          if [[ -d "$_offline_entry" && ! -L "$_offline_entry" && "${_offline_entry##*/}" =~ ^[0-9]{4}-W[0-9]{2}$|^[0-9]{6}$|^[0-9]{8}$ ]]; then
+            log_debug "vmbackup.sh" "backup_vm" "Offline VM cleanup: leaving period folder '${_offline_entry##*/}' in place for the leftover-folder rules"
+            continue
+          fi
+          rm -rf -- "$_offline_entry"
+        done
         if declare -f log_file_operation >/dev/null 2>&1; then
           log_file_operation "delete" "$vm_name" "$backup_dir" "" \
             "directory" "Offline VM cleanup for fresh full backup" "backup_vm" "true"
@@ -5322,13 +5809,22 @@ backup_vm() {
     if [[ "$has_existing_chain" == "true" ]]; then
       if is_dry_run; then
         # DRY-RUN: preview only — mutate nothing. List checkpoints read-only to
-        # report the count that WOULD be cleared; leave CACHED_* at validated
-        # values (no fake fresh-start). The only downstream mutator of that
-        # stale state is the checkpoint-corruption arm below, dry-run-guarded
-        # by item R2-C.
+        # report the count that WOULD be cleared; leave CACHED_CHECKPOINT_COUNT
+        # and CACHED_CHAIN_HEALTHY at validated values (no reset to the real
+        # run's 0/true/clean). CACHED_VALIDATION_STATE stays as validated too,
+        # except in the one case the 154 block below relabels. The only
+        # downstream mutator of that stale state is the checkpoint-corruption
+        # arm below, dry-run-guarded by item R2-C.
         local dr_checkpoints=()
         mapfile -t dr_checkpoints < <(lv_checkpoint_list_virtnbd "$vm_name")
         log_info "vmbackup.sh" "backup_vm" "[DRY-RUN] Would archive existing chain and clear ${#dr_checkpoints[@]} QEMU checkpoint(s) for policy change ${_POLICY_CHANGE_PREVIOUS} → ${_POLICY_CHANGE_CURRENT} (VM: $vm_name)"
+        # 154: the real run clears these checkpoints at this point and goes on
+        # from a clean state, whatever the new policy's folder holds. A gap-free
+        # sequence with no chain in that folder is therefore previewed as the
+        # fresh start it is; every other validated state stays as it was.
+        if [[ "$CACHED_VALIDATION_STATE" == "broken_chain" && "$CACHED_CHAIN_HEALTHY" == "true" ]]; then
+          CACHED_VALIDATION_STATE="fresh_start"
+        fi
       else
         log_info "vmbackup.sh" "backup_vm" "Archiving existing chain before starting new policy baseline"
         
@@ -5345,7 +5841,13 @@ backup_vm() {
               lv_checkpoint_delete_metadata "$vm_name" "$cp" || true
             done
           fi
-          
+
+          # Deleting the checkpoints removes their metadata only: the old
+          # chain's dirty bitmaps stay in QEMU, and the full backup's first
+          # attempt would fail with "Bitmap already exists" (146-B3). Clear
+          # them as the accumulate hard-limit path and the retry's self-heal do.
+          remove_stale_qemu_bitmaps "$vm_name"
+
           # Update cache to reflect fresh start
           CACHED_CHECKPOINT_COUNT=0
           CACHED_CHAIN_HEALTHY="true"
@@ -5455,8 +5957,14 @@ backup_vm() {
     fi
   fi
   
+  # The period id this VM's full-backup marker is compared with below. Return
+  # status 10 from get_current_month means the id is the period of the VM's own
+  # rotation policy (the VM has a vm_overrides.conf entry), not of the default
+  # policy; any other status means the default policy's period. The status is
+  # kept for the override block in the backup type decision below.
   local current_month
-  current_month=$(get_current_month)
+  current_month=$(get_current_month "$vm_name")
+  local own_period_rc=$?
   
   # Create backup directory if needed
   if is_dry_run; then
@@ -5483,14 +5991,23 @@ backup_vm() {
   # This determines whether to request a FULL or AUTO (incremental) backup.
   # virtnbdbackup is passed -l full or -l auto accordingly.
   #
+  # "Month" here, and in the variable, marker and log names, means PERIOD: the
+  # id get_current_month returned above. With status 10 that is the period of
+  # the VM's own rotation policy (a VM with a vm_overrides.conf entry);
+  # otherwise it is the period of the default policy. So a boundary of the
+  # default policy does not by itself restart a VM that has its own policy.
+  #
   # FULL backup is forced when:
-  #   1. MONTH BOUNDARY - First backup of a new month (monthly consolidation)
-  #   2. NEW VM - VM has no prior backups (no .full-backup-month marker)
+  #   1. PERIOD BOUNDARY - The marker names another period than the current one
+  #   2. NEW VM - VM has no prior backups (no .full-backup-month marker).
+  #      Not for a VM with its own policy whose folder already holds backup
+  #      data: there a missing marker, like one naming another period, is taken
+  #      as the current period (the override block below)
   #   3. RECOVERY FLAG - Checkpoint corruption recovery in progress
   #   4. OFFLINE ARCHIVAL - VM was offline, chain was archived, needs fresh base
   #
   # AUTO mode (incremental) when:
-  #   - Within same month as last full backup
+  #   - Within same period as last full backup
   #   - virtnbdbackup decides full vs inc based on checkpoint state
   #
   # LOGGING NOTE:
@@ -5499,9 +6016,9 @@ backup_vm() {
   #   to determine actual outcome: restore_points=1 means full, >1 means inc.
   #
   # NEW VM BEHAVIOR:
-  #   A VM introduced mid-month will get a forced FULL backup on first run
+  #   A VM introduced mid-period will get a forced FULL backup on first run
   #   (no marker file exists), then AUTO (incremental) for remaining days
-  #   of that month. Next month boundary triggers another FULL.
+  #   of that period. Next period boundary triggers another FULL.
   # ═══════════════════════════════════════════════════════════════════════════
   
   local backup_type="auto"
@@ -5526,10 +6043,45 @@ backup_vm() {
     fi
   fi
   
+  # VM WITH ITS OWN POLICY: the folder already holds the current period's chain.
+  # Status 10 (own_period_rc) means current_month is the period of the VM's own
+  # rotation policy, and backup_dir is that same period's folder (the VM folder
+  # for accumulate). Backup data found there therefore belongs to the current
+  # period, whatever the marker says. The marker can differ because an earlier
+  # version wrote the default policy's period id into it (the first run after
+  # an upgrade), or because it is missing. Requesting a FULL then would restart
+  # the VM's chain at a boundary that is not its own, so the marker is taken as
+  # current and rewritten once (a dry run only logs the write), and the VM
+  # carries on with incrementals.
+  # The three extra conditions each leave out a case in which a real run has
+  # already archived the folder's chain before this point, so that it finds no
+  # backup data here and goes on to the FULL below, while a dry run skipped
+  # that archive and still sees the data. Without them a dry run would preview
+  # an incremental where the real run takes a FULL:
+  #   - the VM is shut off: the offline archive and clean earlier in backup_vm;
+  #   - a policy change was detected in this run: the policy-change archive
+  #     earlier in backup_vm;
+  #   - an accumulate VM at or above ACCUMULATE_HARD_LIMIT: the hard-limit
+  #     archive in the pre-backup hook, which a dry run does not call.
+  if [[ "$own_period_rc" == "10" ]] && [[ "$last_full_month" != "$current_month" ]] \
+     && [[ "$vm_status" != "shut off" ]] && [[ "${_POLICY_CHANGE_DETECTED:-false}" != "true" ]] \
+     && { [[ "$vm_policy" != "accumulate" ]] || [[ "$(get_restore_point_count "$backup_dir")" -lt "${ACCUMULATE_HARD_LIMIT:-365}" ]]; } \
+     && find "$backup_dir" -maxdepth 1 \( -name "*.full.data" -o -name "*.inc.virtnbdbackup.*.data" -o -name "*.copy.data" \) -print -quit 2>/dev/null | grep -q .; then
+    log_info "vmbackup.sh" "backup_vm" "VM policy override ($vm_policy): $backup_dir already holds backup data for the VM's current period $current_month - marker '${last_full_month:-none}' is not treated as a new period"
+    last_full_month="$current_month"
+    if is_dry_run; then
+      log_info "vmbackup.sh" "backup_vm" "[DRY-RUN] Would write '$current_month' to full-backup-month marker $full_backup_marker (skipping write)"
+    else
+      echo "$current_month" > "$full_backup_marker"
+    fi
+  fi
+
   # Force full backup if:
-  # 1. Month boundary (different month since last full backup)
+  # 1. Period boundary (the marker names another period than current_month,
+  #    which with status 10 is the period of the VM's own policy)
   # 2. Recovery flag set (checkpoint recovery in progress)
-  # 3. New VM (no marker file, so last_full_month is empty)
+  # 3. New VM (no marker file, so last_full_month is empty), unless the
+  #    override block above took the folder's backup data as the current period
   if [[ "$last_full_month" != "$current_month" ]] || [[ -f "${TEMP_DIR}/vmbackup-recovery-${vm_name}.flag" ]]; then
     backup_type="full"
     log_info "vmbackup.sh" "backup_vm" "FULL BACKUP DECISION: Month boundary detected or recovery flag present"
@@ -5814,10 +6366,26 @@ backup_vm() {
   #############################################################################
   # VM-First Integration: Post-backup hook
   # Handles: retention cleanup, chain lifecycle logging
-  # DRY-RUN: Skip — post_backup_hook updates SQLite
+  # DRY-RUN: Skip — post_backup_hook updates SQLite; instead preview, read-only,
+  # what its retention would apply after this backup: the accumulate archive
+  # retention (ACCUMULATE_RETAIN_POINTS) and Tier 2's reclaim of a stranded
+  # accumulate chain
   #############################################################################
   if is_dry_run; then
     log_info "vmbackup.sh" "backup_vm" "[DRY-RUN] Skipping post_backup_hook (no manifest/chain updates)"
+    # 143-R3: a real run reaches retention via post_backup_hook after a successful backup;
+    # preview (read-only) what its accumulate archive pass would remove after this backup.
+    if declare -f accumulate_retention_preview >/dev/null 2>&1; then
+      accumulate_retention_preview "$vm_name"
+    fi
+    # 146-F2: post_backup_hook's Tier 2 (run_orphan_retention_for_vm) also reclaims the flat
+    # chain and VM-root .archives that a flip away from accumulate strands; preview (read-only)
+    # what it would remove after this backup. Adds no line for a VM with nothing stranded, bar
+    # the one fail-closed ERROR stranded_accumulate_preview's header lists (BACKUP_PATH not
+    # absolute, the VM's folder unresolvable, or the live-chain test unable to run).
+    if declare -f stranded_accumulate_preview >/dev/null 2>&1; then
+      stranded_accumulate_preview "$vm_name"
+    fi
   else
   local backup_duration=$(($(date +%s) - backup_start_epoch))
   post_backup_hook "$vm_name" "success" "$final_backup_type" "$final_size" "$backup_duration"
@@ -5901,8 +6469,18 @@ _log_interrupted_chain() {
       checkpoint=$(get_restore_point_count "$backup_dir" 2>/dev/null || echo "0")
 
     if declare -f sqlite_mark_chain_broken >/dev/null 2>&1; then
+      # 147/C1: the chain on disk is the one the engine was writing for this
+      # VM (_BACKUP_IN_PROGRESS), so the row records that domain's UUID as
+      # perform_backup read it just before running the engine. These lines
+      # add no virsh call of their own (signal-handler context); the function
+      # as a whole can still reach virsh through _prune_real_name above. The
+      # UUID is passed only when it was read for this same VM; otherwise the
+      # sixth argument is empty and the row's vm_uuid becomes NULL (unknown),
+      # never another VM's UUID.
+      local _broken_uuid=""
+      [[ "${_ENGINE_INVOKED_VM:-}" == "$current_vm" ]] && _broken_uuid="${_ENGINE_INVOKED_UUID:-}"
       sqlite_mark_chain_broken "$current_vm" "$period_id" "$chain_id" \
-        "$checkpoint" "interrupted by $signal_name"
+        "$checkpoint" "interrupted by $signal_name" "$_broken_uuid"
       log_warn "vmbackup.sh" "_log_interrupted_chain" \
         "Marked chain $chain_id as broken at checkpoint $checkpoint"
     fi
@@ -5975,9 +6553,45 @@ _handle_slack_rc() {
     esac
 }
 
+# 157: the replication kinds enabled for this instance ("local", "cloud",
+# "local cloud" or nothing), for the report of a session that did not finish:
+# a kind start-up found enabled with at least one destination switched on
+# (start-up decides both for local replication; for cloud replication it looks
+# at the kind's own switch only, so the module's own count of switched-on
+# destinations is asked). Nothing for a session for one VM or a prune session:
+# neither replicates.
+# shellcheck disable=SC2317  # reached only from the EXIT and SIGTERM trap handlers, which call it directly
+_report_repl_kinds() {
+  local kinds="" cloud_dests=0
+  if [[ -z "${_TARGET_VM:-}" && "${_PRUNE_MODE:-false}" != "true" ]]; then
+    [[ "${LOCAL_REPLICATION_MODULE_AVAILABLE:-0}" -eq 1 ]] && kinds="local"
+    if [[ "${CLOUD_REPLICATION_MODULE_AVAILABLE:-0}" -eq 1 ]] && declare -F cloud_replication_get_dest_count >/dev/null 2>&1; then
+      cloud_dests=$(cloud_replication_get_dest_count 2>/dev/null)
+      [[ "$cloud_dests" =~ ^[0-9]+$ && "$cloud_dests" -gt 0 ]] && kinds="${kinds:+$kinds }cloud"
+    fi
+  fi
+  printf '%s' "$kinds"
+}
+
+# 157: true when the session's own normal end has recorded its final status
+# (its sqlite_session_end succeeded in this shell): the session finished, also
+# when a signal reaches it afterwards. Read from this shell, never from the
+# session's row. The exit clean-up ends the session itself, so it notes at its
+# start what it found, and that note is read from then on.
+# shellcheck disable=SC2317  # reached only from the EXIT and SIGTERM trap handlers, which call it directly
+_report_session_finished() {
+  [[ "${_REPORT_OWN_END_RECORDED:-${_SQLITE_SESSION_ENDED:-0}}" == "1" ]]
+}
+
 # MEDIUM FIX #3: Cleanup handler for signal exits to remove temporary files
 cleanup_on_exit() {
   local exit_code=$?
+  # 157: the note _report_session_finished reads once the exit clean-up began.
+  # It keeps its first value: the clean-up's own sqlite_session_end below sets
+  # _SQLITE_SESSION_ENDED, the flag it is copied from, so a copy taken after
+  # that would make a session that did not finish look finished.
+  # shellcheck disable=SC2317  # reached through the EXIT trap, never by a direct call
+  _REPORT_OWN_END_RECORDED="${_REPORT_OWN_END_RECORDED:-${_SQLITE_SESSION_ENDED:-0}}"
   
   # Log interruption/timeout signals clearly
   if [[ $exit_code -eq 130 ]]; then
@@ -6027,7 +6641,37 @@ cleanup_on_exit() {
     fi
   fi
 
-  # Email on pre-flight / non-signal failure (104 Change B).
+  # 157: how the session ended, for the report the two blocks below send.
+  # Taken from the exit status and from this shell's own record of the session,
+  # never from the session's row. A session whose own normal end had recorded
+  # its final status finished, whatever the exit status: with a failed VM it
+  # exits 1, and a signal can still reach it while its report is sent. Any
+  # other: 130 = interrupted, 143 = stopped, another non-zero status = ended
+  # early with an error.
+  # shellcheck disable=SC2317  # reached through the EXIT trap, never by a direct call
+  local _unfinished="" _unfinished_repl=""
+  # shellcheck disable=SC2317  # reached through the EXIT trap, never by a direct call
+  if ! _report_session_finished; then
+    if [[ $exit_code -eq 130 ]]; then
+      _unfinished="interrupted"
+    elif [[ $exit_code -eq 143 ]]; then
+      _unfinished="stopped"
+    elif [[ $exit_code -ne 0 ]]; then
+      _unfinished="error:$exit_code"
+    fi
+  fi
+  # shellcheck disable=SC2317  # reached through the EXIT trap, never by a direct call
+  [[ -n "$_unfinished" ]] && _unfinished_repl=$(_report_repl_kinds)
+
+  # Email on a non-zero exit (104 Change B): a pre-flight or other early
+  # failure, an interrupt (exit 130: the SIGINT handler sends no report of its
+  # own), a stop (exit 143) whose report handle_sigterm did not get out, and a
+  # session that finished and exits non-zero with no email handled yet (a
+  # --prune that ended with errors, a --replicate-only run that returned
+  # early, a backup run with a failed VM whose own send failed).
+  # The report says how the session ended only when _unfinished is set (worked
+  # out above); a finished session's is an ordinary report with no such
+  # statement.
   # Only fires when:
   #   - exit code is non-zero (something went wrong),
   #   - a SQLite session was registered (excludes failures earlier than
@@ -6049,7 +6693,7 @@ cleanup_on_exit() {
     if load_email_config; then
       local _session_end_time _rc=0
       _session_end_time=$(date '+%Y-%m-%d %H:%M:%S %Z')
-      send_backup_report "${session_start_time:-unknown}" "$_session_end_time" "failed" || _rc=$?
+      send_backup_report "${session_start_time:-unknown}" "$_session_end_time" "failed" "$_unfinished" "$_unfinished_repl" || _rc=$?
       _handle_notifier_rc "$_rc" cleanup_on_exit
     else
       log_debug "vmbackup.sh" "cleanup_on_exit" "Email disabled or not configured for this instance"
@@ -6068,7 +6712,7 @@ cleanup_on_exit() {
     if load_slack_config; then
       local _slack_end_time _src=0
       _slack_end_time=$(date '+%Y-%m-%d %H:%M:%S %Z')
-      send_slack_notification "${session_start_time:-unknown}" "$_slack_end_time" "failed" || _src=$?
+      send_slack_notification "${session_start_time:-unknown}" "$_slack_end_time" "failed" "$_unfinished" || _src=$?
       _handle_slack_rc "$_src" cleanup_on_exit
     fi
   fi
@@ -6099,22 +6743,31 @@ cleanup_on_exit() {
     fi
   fi
   
-  # Remove temporary scratch files
+  # Remove temporary scratch files. A dry run removes none: it names each file
+  # a real run would remove.
+  # shellcheck disable=SC2317  # reached through the EXIT trap, never by a direct call
   if [[ -n "$VIRTNBD_SCRATCH_DIR" && -d "$VIRTNBD_SCRATCH_DIR" ]]; then
     # Clean only our backup-related temp files, not other applications' files
     local virtnbd_temps=$(find "$VIRTNBD_SCRATCH_DIR" -maxdepth 1 -name "*virtnbdbackup*" -type f 2>/dev/null)
     if [[ -n "$virtnbd_temps" ]]; then
       while IFS= read -r temp_file; do
-        if rm -f "$temp_file"; then
+        if is_dry_run; then
+          log_debug "vmbackup.sh" "cleanup_on_exit" "[DRY-RUN] Would delete virtnbdbackup temp: $(basename "$temp_file") (a real run removes it) - skipping (read-only)"
+        elif rm -f "$temp_file"; then
           log_debug "vmbackup.sh" "cleanup_on_exit" "Deleted virtnbdbackup temp: $(basename "$temp_file")"
         fi
       done <<< "$virtnbd_temps"
     fi
-    
+
     local vmbackup_temps=$(find "$VIRTNBD_SCRATCH_DIR" -maxdepth 1 -name "*vmbackup*" -type f 2>/dev/null)
     if [[ -n "$vmbackup_temps" ]]; then
       while IFS= read -r temp_file; do
-        if rm -f "$temp_file"; then
+        if is_dry_run; then
+          # A name that also holds "virtnbdbackup" is named above already: a
+          # real run's first pass has removed it before this one looks.
+          [[ "$(basename "$temp_file")" == *virtnbdbackup* ]] && continue
+          log_debug "vmbackup.sh" "cleanup_on_exit" "[DRY-RUN] Would delete vmbackup temp: $(basename "$temp_file") (a real run removes it) - skipping (read-only)"
+        elif rm -f "$temp_file"; then
           log_debug "vmbackup.sh" "cleanup_on_exit" "Deleted vmbackup temp: $(basename "$temp_file")"
         fi
       done <<< "$vmbackup_temps"
@@ -6211,8 +6864,13 @@ handle_sigterm() {
     source "${SCRIPT_DIR}/modules/email_report_module.sh"
     if load_email_config; then
       log_info "vmbackup.sh" "handle_sigterm" "Sending email report before SIGTERM exit..."
-      local _rc=0
-      send_backup_report "${session_start_time:-unknown}" "$session_end_time" "failed" || _rc=$?
+      local _rc=0 _unfinished="" _unfinished_repl=""
+      # shellcheck disable=SC2317  # reached through the SIGTERM trap, never by a direct call
+      if ! _report_session_finished; then
+        _unfinished="stopped"
+        _unfinished_repl=$(_report_repl_kinds)
+      fi
+      send_backup_report "${session_start_time:-unknown}" "$session_end_time" "failed" "$_unfinished" "$_unfinished_repl" || _rc=$?
       _handle_notifier_rc "$_rc" handle_sigterm
     else
       log_debug "vmbackup.sh" "handle_sigterm" "Email disabled or not configured for this instance"
@@ -6225,8 +6883,10 @@ handle_sigterm() {
      [[ -f "${SCRIPT_DIR}/modules/slack_notification_module.sh" ]]; then
     source "${SCRIPT_DIR}/modules/slack_notification_module.sh"
     if load_slack_config; then
-      local _src=0
-      send_slack_notification "${session_start_time:-unknown}" "$session_end_time" "failed" || _src=$?
+      local _src=0 _unfinished=""
+      # shellcheck disable=SC2317  # reached through the SIGTERM trap, never by a direct call
+      _report_session_finished || _unfinished="stopped"
+      send_slack_notification "${session_start_time:-unknown}" "$session_end_time" "failed" "$_unfinished" || _src=$?
       _handle_slack_rc "$_src" handle_sigterm
     fi
   fi
@@ -6238,7 +6898,7 @@ handle_sigterm() {
 # PRUNE MODE — Standalone Backup Cleanup
 #
 # Targeted on-demand cleanup of backup data — archives, periods, or entire VMs.
-# Runs outside of a backup session (no session_id, no email report).
+# A real prune runs as a session of its own (type "prune"); one that fails or does not finish is emailed.
 # Logs to ${BACKUP_PATH}_state/logs/vmprune.log
 #################################################################################
 
@@ -6456,11 +7116,18 @@ _log_replicate_only_summary() {
   log_info "vmbackup.sh" "main" "║  Mode: $mode  (no backups, retention, or FSTRIM)"
   log_info "vmbackup.sh" "main" "╠══════════════════════════════════════════════════════════════════════════════════════════════════════════╣"
 
+  # As in _log_session_summary: under --dry-run nothing was replicated, so each
+  # kind says it was not run and no state file from an earlier session is read.
+
   # Local replication summary
   if [[ "$mode" == "local" || "$mode" == "both" ]]; then
     if [[ "${LOCAL_REPLICATION_MODULE_AVAILABLE:-0}" -eq 1 ]] && declare -f get_replication_summary >/dev/null 2>&1; then
       local local_repl_summary
-      local_repl_summary=$(get_replication_summary 2>/dev/null)
+      if is_dry_run; then
+        local_repl_summary="Not run (dry run)"
+      else
+        local_repl_summary=$(get_replication_summary 2>/dev/null)
+      fi
       if [[ -n "$local_repl_summary" ]]; then
         log_info "vmbackup.sh" "main" "║  LOCAL REPLICATION"
         while IFS= read -r line; do
@@ -6477,7 +7144,11 @@ _log_replicate_only_summary() {
   if [[ "$mode" == "cloud" || "$mode" == "both" ]]; then
     if [[ "${CLOUD_REPLICATION_MODULE_AVAILABLE:-0}" -eq 1 ]] && declare -f get_cloud_replication_summary >/dev/null 2>&1; then
       local cloud_repl_summary
-      cloud_repl_summary=$(get_cloud_replication_summary 2>/dev/null)
+      if is_dry_run; then
+        cloud_repl_summary="Not run (dry run)"
+      else
+        cloud_repl_summary=$(get_cloud_replication_summary 2>/dev/null)
+      fi
       if [[ -n "$cloud_repl_summary" ]]; then
         log_info "vmbackup.sh" "main" "║  CLOUD REPLICATION"
         while IFS= read -r line; do
@@ -6780,7 +7451,14 @@ run_prune_mode() {
         _prune_list "$vm_name"
         return 0
     fi
-    
+    # period: takes a period id only (YYYYMMDD, YYYY-Www or YYYYMM) - refused here, before any disk lookup
+    if [[ "$target" == period:?* && ! "${target#period:}" =~ ^[0-9]{4}-W[0-9]{2}$|^[0-9]{6}$|^[0-9]{8}$ ]]; then
+        echo "Error: Invalid --prune period selector: '${target#period:}'"
+        echo "Run: sudo ./vmbackup.sh --help"
+        log_error "vmbackup.sh" "run_prune_mode" "Invalid selector for --prune period: '$target'"
+        return 1
+    fi
+
     # Validate VM exists on disk (if specified)
     if [[ -n "$vm_name" ]]; then
         local safe_name
@@ -6800,7 +7478,7 @@ run_prune_mode() {
     local target_param="${target#*:}"
     [[ "$target_type" == "$target_param" ]] && target_param=""
 
-    # FF-9 selector validation (defense-in-depth, runs before any disk lookup).
+    # FF-9 selector validation (defense-in-depth, runs before the target lookups below).
     # chain/period reject an EMPTY selector whether or not a ':' was given: a
     # bare `chain`/`period` (no colon) leaves target_param="" (cleared on the
     # line above). The chain-search loop below would then test ".archives/"
@@ -6820,7 +7498,7 @@ run_prune_mode() {
     esac
     # A ':' parameter is only meaningful for archives/chain/period. When a colon
     # is present, reject list/all (no parameter allowed) and reject empty or
-    # path-traversing selectors (e.g. `archives:`, `period:2025/..`, `chain:a/b`)
+    # path-traversing selectors (e.g. `archives:`, `archives:2025/..`, `chain:a/b`)
     # fail-closed. Bare `archives` (no colon, target_param="") stays mass-scoped.
     if [[ "$target" == *:* ]]; then
         case "$target_type" in
@@ -6895,6 +7573,7 @@ run_prune_mode() {
     # Calculate preview — what will be affected
     local preview_bytes=0
     local preview_desc=""
+    local preview_refused=0   # all-VMs preview: backup folders excluded for an unknown rotation policy
     
     case "$target_type" in
         archives)
@@ -6926,6 +7605,16 @@ run_prune_mode() {
                     [[ -d "$vd" ]] || continue
                     local vn=$(basename "$vd")
                     [[ "$vn" == _* || "$vn" == .* ]] && continue
+                    vn=$(_prune_real_name "$vn")   # PRUNE-01: judge the policy by real name, as the sweep does
+                    local _v3_raw _v3_rc
+                    _v3_raw=$(vm_configured_policy_is_known "$vn"; _v3_prc=$?; printf x; exit "$_v3_prc")
+                    _v3_rc=$?
+                    _v3_raw="${_v3_raw%x}"
+                    if [[ $_v3_rc -ne 0 ]]; then
+                        log_error "vmbackup.sh" "run_prune_mode" "Excluding $vn from the archives prune: $(_v3_refusal_phrase "$_v3_rc" "$_v3_raw")"
+                        (( preview_refused++ ))
+                        continue
+                    fi
                     local pd
                     for pd in "$vd"*/; do
                         [[ -d "${pd}.archives" ]] || continue
@@ -6935,6 +7624,7 @@ run_prune_mode() {
                     done
                 done
                 preview_desc="all archives for all VMs"
+                [[ $preview_refused -gt 0 ]] && preview_desc+=" (excluding ${preview_refused} refused: unknown policy)"
             fi
             ;;
         chain)
@@ -6955,6 +7645,39 @@ run_prune_mode() {
             ;;
     esac
     
+    # A named VM whose configured rotation policy is refused frees nothing: the
+    # preview reports the refusal and a real prune fails before the prompt.
+    # --vm may name the VM's backup-folder token (the form --prune list prints),
+    # which is not the name VM_POLICY is keyed by: judge the real name it
+    # resolves to AND the name as typed, and refuse if either is refused.
+    local vm_refusal=""
+    if [[ -n "$vm_name" ]]; then
+        local _v3_raw _v3_rc _v3_who
+        for _v3_who in "$(_prune_real_name "$vm_name")" "$vm_name"; do
+            _v3_raw=$(vm_configured_policy_is_known "$_v3_who"; _v3_prc=$?; printf x; exit "$_v3_prc")
+            _v3_rc=$?
+            _v3_raw="${_v3_raw%x}"
+            [[ $_v3_rc -ne 0 ]] && break
+        done
+        if [[ $_v3_rc -ne 0 ]]; then
+            vm_refusal="$vm_name"
+            [[ "$_v3_who" != "$vm_name" ]] && vm_refusal+=" (resolves to VM '$_v3_who')"
+            vm_refusal+=" - $(_v3_refusal_phrase "$_v3_rc" "$_v3_raw")"
+            preview_bytes=0
+            log_error "vmbackup.sh" "run_prune_mode" "Refusing prune of $vm_refusal"
+            # The row names the refused target in the removal helpers' audit terms.
+            local refused_type="$target_type" refused_path="$vm_dir" refused_period="$target_param"
+            case "$target_type" in
+                archives) [[ -n "$target_param" ]] && refused_path="$archives_dir" ;;
+                chain)    refused_type="archive_chain"; refused_path="$found_chain"; refused_period="$found_period" ;;
+                period)   refused_path="$period_dir" ;;
+                all)      refused_type="vm_all" ;;
+            esac
+            log_retention_action "error" "$_v3_who" "$refused_type" "$refused_path" "$refused_period" \
+                "$_v3_raw" "0" "0" "0" "0" "unknown_policy" "prune" "false" "prune"
+        fi
+    fi
+
     local preview_size
     preview_size=$(_format_size "$preview_bytes")
     
@@ -6962,6 +7685,7 @@ run_prune_mode() {
     echo ""
     echo "vmbackup prune — ${preview_desc}"
     echo "  Space to free: ${preview_size}"
+    [[ -n "$vm_refusal" ]] && echo "  Refused: cannot prune $vm_refusal"
     
     if [[ "$dry_run" == "true" ]]; then  # [DRY-RUN-KEEPER: reads L6012 local snapshot, see 109-phase7-spec.md §1.3.5]
         echo "  [DRY RUN] No data will be deleted."
@@ -6970,6 +7694,8 @@ run_prune_mode() {
         return 0
     fi
     
+    [[ -n "$vm_refusal" ]] && return 1
+
     # Confirmation prompt (unless --yes)
     if [[ "$_PRUNE_CONFIRM_SKIP" != "true" ]]; then
         echo ""
@@ -6995,15 +7721,25 @@ run_prune_mode() {
     # virtnbdbackup holder -> return 1 WITHOUT touching the file; a dead/reused
     # PID -> reap + acquire. No has_lock pre-probe (that probe is destructive and
     # its regex misses vmrestore). The all-VMs sweep locks per VM in its own loop.
+    # OBS-25: create_lock fails the same way when the lock file cannot be
+    # written (a full or read-only disk); only a live holder means a backup or
+    # restore is in progress, so the refusal names the reason it found.
     if [[ -n "$vm_name" ]]; then
         if ! create_lock "$vm_name"; then
             local _lf
             _lf=$(vm_lock_file "$vm_name" 2>/dev/null)
             local _hp=""
             [[ -n "$_lf" && -f "$_lf" ]] && _hp=$(cat "$_lf" 2>/dev/null)
-            echo "Error: Cannot prune $vm_name - a backup or restore is in progress (PID ${_hp:-unknown})"
-            echo "Retry after the backup/restore completes."
-            log_error "vmbackup.sh" "run_prune_mode" "Refusing prune of $vm_name - live lock held by PID ${_hp:-unknown}"
+            if vm_lock_holder_live "$_hp"; then
+                echo "Error: Cannot prune $vm_name - a backup or restore is in progress (PID ${_hp:-unknown})"
+                echo "Retry after the backup/restore completes."
+                log_error "vmbackup.sh" "run_prune_mode" "Refusing prune of $vm_name - live lock held by PID ${_hp:-unknown}"
+            else
+                echo "Error: Cannot prune $vm_name - its lock file could not be created: ${_lf:-(path unknown)}"
+                echo "No backup or restore holds it; the disk may be full or read-only. Nothing was removed."
+                echo "Free a little space on that disk, or make it writable, then run the prune again."
+                log_error "vmbackup.sh" "run_prune_mode" "Refusing prune of $vm_name - its lock file could not be created: ${_lf:-(path unknown)} (no live process holds it; the disk may be full or read-only)"
+            fi
             return 1
         fi
     fi
@@ -7015,6 +7751,14 @@ run_prune_mode() {
     # FF-52 (R5-C): rc-neutral count of VMs the all-VMs sweep skipped because a
     # live lock was held; surfaced in the summary so a skip is never silent.
     local skipped_locked=0
+    # OBS-25: how many of those skips were for a lock file that could not be
+    # created (no live holder); they stay in skipped_locked, and this only
+    # changes the summary's reason.
+    local skipped_nolockfile=0
+    # rc-neutral count of backup folders the all-VMs sweep refused because their
+    # VM's configured rotation policy is unknown; surfaced in the summary like
+    # skipped_locked.
+    local refused_policy=0
     
     case "$target_type" in
         archives)
@@ -7057,16 +7801,34 @@ run_prune_mode() {
                     local vn=$(basename "$vd")
                     [[ "$vn" == _* || "$vn" == .* ]] && continue
                     vn=$(_prune_real_name "$vn")   # PRUNE-01: token/legacy folder -> real name for policy + SQLite
+                    local _v3_raw _v3_rc
+                    _v3_raw=$(vm_configured_policy_is_known "$vn"; _v3_prc=$?; printf x; exit "$_v3_prc")
+                    _v3_rc=$?
+                    _v3_raw="${_v3_raw%x}"
+                    if [[ $_v3_rc -ne 0 ]]; then
+                        log_error "vmbackup.sh" "run_prune_mode" "Refusing archives prune for $vn: $(_v3_refusal_phrase "$_v3_rc" "$_v3_raw")"
+                        log_retention_action "error" "$vn" "archives" "${vd%/}" "" "$_v3_raw" "0" "0" "0" "0" \
+                            "unknown_policy" "prune" "false" "prune"
+                        (( refused_policy++ ))
+                        continue
+                    fi
                     # FF-52 (R5-C): lock this VM before sweeping its archives.
                     # create_lock-first (no destructive pre-probe); a live
                     # vmbackup/vmrestore/virtnbdbackup holder -> skip this VM with
                     # a WARN naming the holder (fail-closed, never queue-behind).
+                    # OBS-25: with no live holder, the lock file could not be
+                    # created; the WARN says so, as the one-VM refusal above does.
                     if ! create_lock "$vn"; then
                         local _hp=""
                         local _lf
                         _lf=$(vm_lock_file "$vn" 2>/dev/null)
                         [[ -n "$_lf" && -f "$_lf" ]] && _hp=$(cat "$_lf" 2>/dev/null)
-                        log_warn "vmbackup.sh" "run_prune_mode" "Skipping archives prune for $vn: live lock held by PID ${_hp:-unknown}"
+                        if vm_lock_holder_live "$_hp"; then
+                            log_warn "vmbackup.sh" "run_prune_mode" "Skipping archives prune for $vn: live lock held by PID ${_hp:-unknown}"
+                        else
+                            log_warn "vmbackup.sh" "run_prune_mode" "Skipping archives prune for $vn: its lock file could not be created: ${_lf:-(path unknown)} (no live process holds it; the disk may be full or read-only). Nothing was removed for $vn; free a little space on that disk, or make it writable, then run the prune again"
+                            (( skipped_nolockfile++ ))
+                        fi
                         (( skipped_locked++ ))
                         continue
                     fi
@@ -7147,9 +7909,20 @@ run_prune_mode() {
     # FF-52 (R5-C): surface VMs the all-VMs sweep skipped because a live lock was
     # held. rc-neutral — a skip is not a failure, but it must be visible so an
     # operator never reads "skipped, backup in progress" as "nothing to prune".
+    # OBS-25: when some of them had a lock file that could not be created, the
+    # reason says so instead (the count is the same).
     if [[ ${skipped_locked:-0} -gt 0 ]]; then
-        echo "  Skipped (locked): ${skipped_locked} (a backup/restore was in progress; retry later)"
-        log_warn "vmbackup.sh" "run_prune_mode" "Prune skipped ${skipped_locked} VM(s) holding a live lock"
+        if [[ ${skipped_nolockfile:-0} -gt 0 ]]; then
+            echo "  Skipped (locked): ${skipped_locked} (${skipped_nolockfile} of them because the lock file could not be created - the disk may be full or read-only; check ${LOG_FILE})"
+            log_warn "vmbackup.sh" "run_prune_mode" "Prune skipped ${skipped_locked} VM(s) it could not lock, ${skipped_nolockfile} of them because the lock file could not be created"
+        else
+            echo "  Skipped (locked): ${skipped_locked} (a backup/restore was in progress; retry later)"
+            log_warn "vmbackup.sh" "run_prune_mode" "Prune skipped ${skipped_locked} VM(s) holding a live lock"
+        fi
+    fi
+    if [[ ${refused_policy:-0} -gt 0 ]]; then
+        echo "  Refused (unknown policy): ${refused_policy} (their archives were kept; check ${LOG_FILE})"
+        log_warn "vmbackup.sh" "run_prune_mode" "Prune refused ${refused_policy} backup folder(s) whose VM's rotation policy is unknown"
     fi
     if [[ $fail_count -gt 0 ]]; then
         echo "  Errors: ${fail_count} (check ${LOG_FILE})"
@@ -7188,7 +7961,6 @@ main() {
   init_logging
   
   log_info "vmbackup.sh" "main" "===== VM BACKUP SESSION START ====="
-  log_info "vmbackup.sh" "main" "100% vibe coded. Could be 100% wrong."
   log_info "vmbackup.sh" "main" "Config instance: ${CONFIG_INSTANCE:-default}"
   
   if is_dry_run; then
@@ -7531,6 +8303,30 @@ main() {
   backed_up_count=$((backed_up_count - skipped_count))
   
   log_info "vmbackup.sh" "main" "Backup phase complete: $backed_up_count backed up, $excluded_count excluded, $skipped_count skipped, $fail_count failed"
+
+  # 145/T1: backup directories whose VM is no longer in libvirt (renamed or
+  # deleted) are visited by no retention tier - every tier runs inside
+  # backup_vm. FULL sessions only (--run without --vm, real or --dry-run): after
+  # the per-VM loop, before replication and the email report. The sweep
+  # reports them and keeps their absence clock, and deletes nothing; the
+  # reclaim below then removes (under --dry-run or RETENTION_ORPHAN_DRY_RUN=true,
+  # previews) the period folders of each one whose grace period has run out and
+  # (155) what vmbackup itself wrote at its top level; what it did not write stays.
+  # Neither touches the session's result (exit code, final status, per-VM outcomes).
+  if [[ "${_BACKUP_MODE:-false}" == "true" && -z "${_TARGET_VM:-}" \
+        && "${_PRUNE_MODE:-false}" != "true" && -z "${_REPLICATE_ONLY_MODE:-}" ]]; then
+    if declare -F run_stranded_dir_sweep >/dev/null 2>&1; then
+      run_stranded_dir_sweep
+      # 145/R1: then reclaim what the sweep found DUE - only when its libvirt
+      # listing was usable; a --dry-run previews and removes nothing, and
+      # RETENTION_ORPHAN_DRY_RUN=true previews too (its stub cleanup still runs).
+      if declare -F run_stranded_dir_reclaim >/dev/null 2>&1; then
+        run_stranded_dir_reclaim
+      fi
+    else
+      log_warn "vmbackup.sh" "main" "Stranded backup directory check skipped this session: run_stranded_dir_sweep is not loaded (modules/retention_module.sh incomplete)"
+    fi
+  fi
   
   #=============================================================================
   # REPLICATION PHASE (Local + Cloud)

@@ -1,6 +1,6 @@
 # vmrestore — VM Restore Guide
 
-> **100% vibe coded. Could be 100% wrong.**
+> **100% vibe coded. Could be %100 wrong.**
 >
 > Appropriate testing in any and all environments is required. Build your own confidence that the restores work.
 >
@@ -21,7 +21,7 @@
 - Catalogue-aware listing and restore-session history via the shared SQLite catalogue
 - Dry-run mode to preview every restore before executing
 
-> **Version:** 0.6.1 (ships in the unified vmbackup package)
+> **Version:** 0.6.3 (ships in the unified vmbackup package)
 > **Underlying tools:** virtnbdrestore v2.28
 
 ---
@@ -86,9 +86,14 @@ sudo vmrestore --vm my-vm --restore-path /var/lib/libvirt/images
 # Clone — create an independent copy with new identity
 sudo vmrestore --vm my-vm --name test-clone --restore-path /var/lib/libvirt/images
 
-# Restore a specific point in time
-sudo vmrestore --vm my-vm --period 2026-W10 --restore-point 3 \
+# Restore a specific point in time (restore point 3 of the newest period's chain)
+sudo vmrestore --vm my-vm --restore-point 3 \
   --restore-path /var/lib/libvirt/images
+
+# Restore from a period that has ended: its chains are archived inside it.
+# Find the chain with --list-restore-points, then pass its path
+sudo vmrestore --vm /mnt/backups/vm/my-vm/2026-W10/.archives/chain-2026-03-09 \
+  --restore-point 1 --restore-path /var/lib/libvirt/images
 
 # Replace a single disk in-place (VM must be shut off)
 sudo vmrestore --vm my-vm --disk vdb
@@ -134,15 +139,16 @@ Although vmrestore now ships in the vmbackup package, it does **not** require a 
 1. **Access to the backup storage** — the directory tree containing `.data` files, config XMLs, TPM state, and NVRAM files that vmbackup created
 2. **The backup path** — either passed explicitly via `--backup-path`, or resolved automatically from vmbackup's config file. By default vmrestore reads `/opt/vmbackup/config/default/vmbackup.conf`; use `--config-instance <name>` or set the `VMBACKUP_INSTANCE` environment variable to select a different instance
 
-Even though it now shares vmbackup's `lib/` and SQLite catalogue, vmrestore remains operationally self-contained for recovery: it reads vmbackup's on-disk output format directly and needs neither a running vmbackup nor the catalogue to restore. When the catalogue is present it records the restore there; when it is absent it logs a single `WARN` and continues.
+Even though it now shares vmbackup's `lib/` and SQLite catalogue, vmrestore remains operationally self-contained for recovery: it reads vmbackup's on-disk output format directly and needs neither a running vmbackup nor the catalogue to restore. When the catalogue is present it records the restore there, and when it is missing vmrestore creates it and records the restore in the new one; when it cannot be created or read, vmrestore logs an ERROR saying why and `catalogue init skipped; restore will not be recorded`, and continues.
 
 ### From GitHub Release (.deb) — Recommended
 
 vmrestore is installed by the **vmbackup** package — there is no separate vmrestore `.deb`.
 
+Download the latest `.deb` from [Releases](https://github.com/doutsis/vmbackup/releases) and install:
+
 ```bash
-wget https://github.com/doutsis/vmbackup/releases/download/v0.6.1/vmbackup_0.6.1_all.deb
-sudo apt install ./vmbackup_0.6.1_all.deb
+sudo apt install ./vmbackup_*_all.deb
 ```
 
 The package declares `Provides: vmrestore` / `Replaces: vmrestore (<< 0.6.0)`, so `apt` removes any old standalone `vmrestore` package automatically on upgrade.
@@ -153,7 +159,7 @@ The package declares `Provides: vmrestore` / `Replaces: vmrestore (<< 0.6.0)`, s
 git clone https://github.com/doutsis/vmbackup.git
 cd vmbackup
 sudo make install                       # or, to build a package:
-make package && sudo apt install ./build/vmbackup_0.6.1_all.deb
+make package && sudo apt install ./build/vmbackup_*_all.deb
 ```
 
 ### Uninstall
@@ -312,7 +318,7 @@ sudo vmbackup --status --restores            # recent restores
 sudo vmbackup --status --restores --days 30  # last 30 days
 ```
 
-Tracking never blocks a recovery: if the catalogue is unavailable the restore proceeds after a single `WARN`, and `--dry-run` writes no row.
+Tracking never blocks a recovery: if the catalogue cannot be created or read, vmrestore logs an ERROR saying why and `catalogue init skipped; restore will not be recorded`, and the restore proceeds; `--dry-run` writes no row. A catalogue at rest on a read-only mount — a snapshot, or a copy brought back from a replica, without its two side files `vmbackup.db-wal` and `vmbackup.db-shm` — cannot be opened at all: vmrestore then logs one ERROR, `Catalogue cannot be read: <path> (sqlite3: <reason>); no upgrade was tried`, and tries no upgrade.
 
 ---
 ## 4. Understanding Your Backups
@@ -334,13 +340,13 @@ vmbackup uses `virtnbdbackup` in **hybrid** mode to create online, thin-provisio
 
 #### How vmbackup Decides Backup Type
 
-1. **Day 1 of period** (or empty target dir): `virtnbdbackup -l full` — creates a full baseline and checkpoint `virtnbdbackup.0`
+1. **Day 1 of period** (or empty target dir): `virtnbdbackup -l full` — creates a full baseline and checkpoint `virtnbdbackup.0`. Before it, the closing period's chain is archived into that period's own `.archives/`
 2. **Subsequent days in period**: `virtnbdbackup -l auto` — virtnbdbackup detects the existing full backup and automatically creates an incremental, adding checkpoint `virtnbdbackup.N`
-3. **Chain break** (backup chain corruption, policy change): Archives old chain to `.archives/`, starts fresh full backup
+3. **Chain break** (backup chain corruption): Archives old chain to `.archives/`, starts fresh full backup. A rotation-policy change also starts a fresh full backup, in the new policy's folder, but normally archives nothing: the old chain stays where it is
 
 #### Key Concept: Everything Needed for Restore Lives in One Directory
 
-Each period directory (e.g., `202602/` or `20260222/`) — or the VM root for accumulate policy — is a self-contained backup set containing:
+Each chain is a self-contained backup set: the chain lying directly in a period directory (e.g., `202602/` or `20260222/`) — or in the VM root for accumulate policy — and each archived chain in an `.archives/chain-<date>/` folder. Once a period has ended, its directory holds only archived chains. Each set contains:
 - Full backup data file(s): `*.full.data` or `*.copy.data`
 - Incremental data files: `*.inc.virtnbdbackup.N.data`
 - Checkpoint XMLs: `checkpoints/virtnbdbackup.N.xml`
@@ -382,11 +388,12 @@ Chain start:  vda.full.data                   ← Checkpoint 0 (cp0) — FULL ba
 #### When Does a Chain Break?
 
 vmbackup archives the current chain and starts fresh when:
+- A new period begins: the VM's first backup of a new day, week or month archives the closing period's chain inside that period's directory (not for `accumulate`, which has no periods)
 - Backup chain corruption is detected
-- Backup policy changes (e.g., monthly → daily)
-- Manual chain break
 
-Archived chains are moved to `.archives/chain-YYYY-MM-DD[.N]/` within the period directory. They remain fully restorable via vmrestore.
+A rotation-policy change (e.g., monthly → daily) also starts fresh, with a full backup in the new policy's folder, but normally archives nothing: the old chain stays as it is in its old period directory (or, after a change away from `accumulate`, in the VM root) until retention reclaims it.
+
+Archived chains are moved to `.archives/chain-YYYY-MM-DD[.N]/` within the period directory (within the VM root for `accumulate`), dated by the day of the backup that archived them. They remain restorable with vmrestore, by the chain's path (see [9.6](#96-restore-from-an-archived-chain)).
 
 ---
 
@@ -695,9 +702,92 @@ sudo vmrestore --list-restore-points my-vm
 sudo vmrestore --list-restore-points my-vm --period 2026-W09
 ```
 
-Shows every retention period with its numbered restore points, dates, types (FULL, Incremental, COPY), per-checkpoint disk set, and any archived chains (with their restore points expanded inline). No log files are created for read-only commands.
+Shows every retention period with its numbered restore points, dates, types (FULL, Incremental, COPY), per-checkpoint disk set, and any archived chains (with their restore points expanded inline). A chain that is incomplete, or that was backed up from a different machine with the same VM name, is flagged (see the note and the section below). No log files are created for read-only commands.
 
 > **Incomplete chains:** a chain with missing per-disk data files or `qcow.json` sidecars (for example, one truncated by an interrupted backup) is flagged `⚠ INCOMPLETE` and is **refused** as the default `latest` restore target. Restore an earlier good restore point instead, or — for forensic recovery only — override with `--include-incomplete`. CD-ROM/floppy devices are correctly ignored when judging completeness, so VMs with optical drives are not false-flagged.
+
+#### Chains from a different machine
+
+Backup folders are keyed on the VM's name. Delete a VM and create a new one under the same name, and the new machine's backups go to the same folder. vmbackup keeps the two machines' data apart: when the new machine's first backup finds the old machine's chain in the folder it backs up into, it archives that chain and takes a full backup (with vmbackup's default `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION=yes`). The old machine's chains stay in the VM's folder, though, as archived chains — the chains of earlier periods archived at each period boundary, and the last one archived by the new machine's first backup — and they are not earlier states of the new VM. A closed period's chain is left unarchived in its period folder only when its boundary archive fails, which vmbackup logs as an ERROR.
+
+`--list-restore-points` marks every chain it lists that was backed up from a different machine than the one the VM's backup folder now belongs to:
+
+- **A chain's machine** is the UUID in its own stored domain XML (`vmconfig.virtnbdbackup.*.xml`, or `config/*.xml` when the chain has none).
+- **The folder's current machine** is the machine of its newest backup: the chain, archived or not, that holds the newest restore point anywhere in the VM's folder.
+- **An archived chain's row** ends in `⚠ DIFFERENT MACHINE` — after `⚠ INCOMPLETE` when both apply — and a reason line under the row names both UUIDs.
+- **A period folder's chain**, the chain directly in the VM's folder (`accumulate`), and an archived chain listed by its own path get a `⚠ DIFFERENT MACHINE: <reason>` line in their block, after any `⚠ INCOMPLETE` line.
+- The marks are the same whether you name the VM or give a path to it, and whatever `--period` selects: the current machine is always taken from the whole VM folder.
+
+For example, `my-vm` (weekly policy) was deleted and recreated under the same name on Wednesday 11 March. The old machine's Monday 9 March backup, the first of `2026-W11`, archived its `2026-W10` chain as `chain-2026-03-09`, and the new machine's first backup archived the old machine's Monday/Tuesday chain as `chain-2026-03-11`, so `2026-W10` itself lists no restore points:
+
+```
+Restore Points: my-vm
+
+  ── 2026-W11 ──
+  Directory: /mnt/vm-backups/my-vm/2026-W11
+  Type: incremental
+  Disks: vda
+
+  Restore Point   Date                 Type            Disk(s)
+  ──────────────────────────────────────────────────────────────────────
+  0                 2026-03-11 22:00:01  FULL (base)     vda
+  1                 2026-03-12 22:00:01  Incremental     vda
+  ──────────────────────────────────────────────────────────────────────
+  Total: 2
+
+  Archived Chains:
+    chain-2026-03-11                 1.1G  incremental  [vda] ⚠ DIFFERENT MACHINE
+      ⚠ DIFFERENT MACHINE: this chain was backed up from a different machine that had this VM's name (chain UUID 5b0c7e8a-2f4d-4c1e-9a3b-7d6e5f4a3b21; the VM's current UUID, from its newest backup, is c9d8e7f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f)
+  Restore Point   Date                 Type            Disk(s)
+  ──────────────────────────────────────────────────────────────────────
+  0                 2026-03-09 22:00:01  FULL (base)     vda
+  1                 2026-03-10 22:00:01  Incremental     vda
+  ──────────────────────────────────────────────────────────────────────
+  Total: 2
+
+
+  ── 2026-W10 ──
+  Directory: /mnt/vm-backups/my-vm/2026-W10
+  Type: unknown
+
+  Restore Point   Date                 Type            Disk(s)
+  ──────────────────────────────────────────────────────────────────────
+  ──────────────────────────────────────────────────────────────────────
+  Total: 0
+
+  Archived Chains:
+    chain-2026-03-09                 1.6G  incremental  [vda] ⚠ DIFFERENT MACHINE
+      ⚠ DIFFERENT MACHINE: this chain was backed up from a different machine that had this VM's name (chain UUID 5b0c7e8a-2f4d-4c1e-9a3b-7d6e5f4a3b21; the VM's current UUID, from its newest backup, is c9d8e7f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f)
+  Restore Point   Date                 Type            Disk(s)
+  ──────────────────────────────────────────────────────────────────────
+  0                 2026-03-02 22:00:01  FULL (base)     vda
+  1                 2026-03-03 22:00:01  Incremental     vda
+  2                 2026-03-04 22:00:01  Incremental     vda
+  3                 2026-03-05 22:00:01  Incremental     vda
+  4                 2026-03-06 22:00:01  Incremental     vda
+  5                 2026-03-07 22:00:01  Incremental     vda
+  6                 2026-03-08 22:00:01  Incremental     vda
+  ──────────────────────────────────────────────────────────────────────
+  Total: 7
+```
+
+**Read from the backup tree alone.** The mark reads only the chains' stored domain XML, never the catalogue or libvirt, so a disaster-recovery host with only the backup tree mounted shows the same marks. Chains stored before an upgrade to this release are judged the same way, from their XML: nothing needs migrating.
+
+**Unknown is never "different".** There is no mark:
+
+- for a chain whose stored XML carries no UUID, or more than one;
+- for anything in a VM folder whose current machine cannot be told — the newest backup's XML carries no UUID, chains of two machines share the newest restore point's time, or part of the folder cannot be read;
+- for chains the same machine archived — by rotation, a policy change, a copy backup or lost checkpoints.
+
+A host whose VMs have never been recreated under the same name shows no mark. The README's Known Issues describe two setups in which the mark can be missing or wrong: software that adds its own `<uuid>` element to a domain's XML metadata, and VM names that look like backup period ids.
+
+**Restoring from a marked chain.** A restore from such a chain — real or `--dry-run`, any restore type — logs one WARN line before the restore starts:
+
+```
+[2026-03-13 09:12:44 UTC] [WARN] [vmrestore.sh] [restore_vm] ⚠ DIFFERENT MACHINE: /mnt/vm-backups/my-vm/2026-W11/.archives/chain-2026-03-11 — this chain was backed up from a different machine that had this VM's name (chain UUID 5b0c7e8a-2f4d-4c1e-9a3b-7d6e5f4a3b21; the VM's current UUID, from its newest backup, is c9d8e7f6-1a2b-4c3d-8e9f-0a1b2c3d4e5f). Informational only: this does not block the restore.
+```
+
+The restore then proceeds exactly as it would without the mark: no prompt, no new option, the same result and exit status. The refusal of incomplete chains, and `--include-incomplete`, are unchanged. Check which machine you want before restoring in place of the current VM. To look at the old machine's disk without touching the current VM, restore it as a clone under another name with `--name` ([9.7](#97-clone-restore---name)).
 
 ### 9.3 Disaster Recovery Restore (DR)
 
@@ -715,19 +805,23 @@ sudo vmrestore --vm my-vm --restore-path /var/lib/libvirt/images --force
 
 The `--force` flag undefines the existing VM before restoring. The VM must be **shut off** first.
 
+> **If the original UUID cannot be restored:** a DR restore keeps the machine's UUID by re-injecting the one stored in the backup (see [Disaster Recovery (DR) Restore](#disaster-recovery-dr-restore)). If that step fails, vmrestore logs a WARN (`UUID re-inject failed; VM re-defined with assigned UUID …`) and the VM keeps the new UUID it was defined with. Its next backup then makes that UUID the VM's current machine, so `--list-restore-points` marks the VM's chains from before the restore `⚠ DIFFERENT MACHINE` — literally true, since the domain's UUID changed (see [Chains from a different machine](#chains-from-a-different-machine)).
+
 ### 9.4 Point-in-Time Restore (Specific Date or Restore Point)
 
-Restore to a **specific period** (date):
+Restore from a **specific period** (date). A period's chain lies directly in its folder only while the period is current: at the VM's first backup of the next period, vmbackup archives it into the period's own `.archives/`. So `--period` restores the current period (or a period folder whose chain was never archived, such as the last folder of a former rotation policy), and a period that has ended is restored by its archived chain's path:
 
 ```bash
-# Daily policy — restore from March 2 backup
-sudo vmrestore --vm my-vm --period 20260302 \
+# Weekly policy — the current week, whose chain is still in its folder
+sudo vmrestore --vm my-vm --period 2026-W12 \
   --restore-path /var/lib/libvirt/images
 
-# Weekly policy — restore from week 9
-sudo vmrestore --vm my-vm --period 2026-W09 \
+# Daily policy — the March 2 backup, archived by the March 3 backup
+sudo vmrestore --vm /mnt/backups/vm/my-vm/20260302/.archives/chain-2026-03-03 \
   --restore-path /var/lib/libvirt/images
 ```
+
+`sudo vmrestore --list-restore-points my-vm` lists every period with its archived chains. A chain's path is the period's `Directory:` followed by `/.archives/` and the chain's name (see [9.6](#96-restore-from-an-archived-chain)).
 
 Restore to a **specific restore point** within a period:
 
@@ -765,10 +859,12 @@ This applies to DR, clone, and disk restore modes equally, and works with both a
 When `--vm` contains a `/`, vmrestore treats it as a path: `basename` becomes the VM name and `dirname` overrides the backup path. This is useful when the backup path differs from the configured default.
 
 ```bash
-# Backup path derived from the --vm argument
+# Backup path derived from the --vm argument: /mnt/backups/vm
 sudo vmrestore --vm /mnt/backups/vm/my-vm \
-  --period 20260302 --restore-path /tmp/restore
+  --restore-path /tmp/restore
 ```
+
+Name the VM's folder, as here, or an archived chain ([9.6](#96-restore-from-an-archived-chain)). A period's chain is restored by `--period` only while the period is current ([9.4](#94-point-in-time-restore-specific-date-or-restore-point)). Naming a period folder itself in `--vm` makes the VM's folder the backup path, so vmrestore keeps a catalogue of its own inside it; see the [README's known issue](README.md#restoring-a-backup-from-an-ended-period-an-error-line-no-restore-record-no-lock-against-the-nightly-backup).
 
 ### 9.6 Restore from an Archived Chain
 
@@ -781,6 +877,12 @@ sudo vmrestore \
 ```
 
 vmrestore detects data files directly in the provided path and uses it as the data directory without period resolution.
+
+In this release the restored data is correct, but vmrestore logs an ERROR (`INT-19: refusing to initialise state dir inside .archives`) and `catalogue init skipped; restore will not be recorded`, so it is missing from vmbackup's restore history. Its lock is taken under the chain folder's name, not the VM's, so a backup of the VM that starts during the restore is not held off. See the [README's known issue](README.md#restoring-a-backup-from-an-ended-period-an-error-line-no-restore-record-no-lock-against-the-nightly-backup) for what to do.
+
+For an `accumulate` VM with `ACCUMULATE_RETAIN_POINTS` set, retention removes the oldest archived chains; see [Accumulate Safety Limits](#accumulate-safety-limits) before restoring from one during the backup window.
+
+If `--list-restore-points` marks the chain `⚠ DIFFERENT MACHINE`, it was backed up from a different machine that had this VM's name. Restoring from it logs one WARN line naming both UUIDs before the restore starts, and then proceeds exactly as usual — see [Chains from a different machine](#chains-from-a-different-machine). To look at such a chain's disk without replacing the current VM, restore it as a clone with `--name`.
 
 ### 9.7 Clone Restore (`--name`)
 
@@ -922,17 +1024,17 @@ sudo vmrestore --vm my-vm --disk all --no-pre-restore
 
 #### Checkpoint Chain Invalidation
 
-Replacing a disk invalidates the QEMU checkpoint bitmaps that [vmbackup](https://github.com/doutsis/vmbackup) uses for incremental backups. The next backup will detect the mismatch.
+Replacing a disk invalidates the QEMU checkpoint bitmaps that [vmbackup](https://github.com/doutsis/vmbackup) uses for incremental backups, so the VM's current chain cannot be continued.
 
-By default, vmbackup's `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION` is set to `yes` — it automatically archives the old chain and starts a fresh FULL backup. No manual intervention is needed.
+By default, vmbackup's `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION` is set to `yes` — its next backup archives the old chain and starts a fresh FULL backup. No manual intervention is needed.
 
-If auto-recovery has been disabled (`warn`), vmbackup will fail until you manually clean the stale checkpoints:
+With `warn` or `no`, the next backup does the same by itself when the VM is still shut off at that backup, as an in-place restore leaves it, and when it is the first backup of a new period. A backup taken while the VM is running, in the same period, reports a broken checkpoint chain (`CHECKPOINT CORRUPTION RECOVERY REQUIRED`) and does not clear the old checkpoints. To avoid that, back the VM up before you start it, or set the value to `yes`:
 
 ```bash
-for cp in $(virsh checkpoint-list my-vm --name 2>/dev/null); do
-  virsh checkpoint-delete my-vm $cp --metadata
-done
+sudo vmbackup --run --vm my-vm
 ```
+
+Deleting the checkpoints by hand does not help: while the chain's files are still in the period folder, `warn` and `no` then refuse the backup as stale checkpoint data.
 
 #### Point-in-Time Disk Restore
 
@@ -996,16 +1098,23 @@ Shows the virtnbdrestore command that would be run, safety check results, predic
 Validate backup integrity (checksum verification):
 
 ```bash
-sudo vmrestore --verify my-vm --period 2026-W09
+sudo vmrestore --verify my-vm
 ```
 
 View backup metadata as JSON:
 
 ```bash
-sudo vmrestore --dump my-vm --period 2026-W09
+sudo vmrestore --dump my-vm
 ```
 
-Both commands pass through to `virtnbdrestore -o verify` and `virtnbdrestore -o dump` respectively.
+Both commands pass through to `virtnbdrestore -o verify` and `virtnbdrestore -o dump` respectively, on the backup files lying directly in a period folder: the newest period's, or the one `--period` names. A period that has ended holds none (its chains are archived), so check an archived chain by giving its path as `--backup-path`:
+
+```bash
+sudo vmrestore --verify my-vm \
+  --backup-path /mnt/backups/vm/my-vm/2026-W09/.archives/chain-2026-03-02
+```
+
+vmrestore then logs an ERROR (`INT-19: refusing to initialise state dir inside .archives`) and `catalogue init skipped; restore will not be recorded`; the check itself is not affected.
 
 ---
 ## 10. Restore Walkthroughs by Policy
@@ -1014,7 +1123,7 @@ These walkthroughs show what [vmbackup](https://github.com/doutsis/vmbackup) pro
 
 ### 10.1 Weekly Rotation Policy
 
-**Setup**: VM `my-vm`, weekly rotation policy, vmbackup runs once daily. Three weeks of backups: `2026-W10/`, `2026-W11/`, `2026-W12/`.
+**Setup**: VM `my-vm`, weekly rotation policy, vmbackup runs once daily. Three weeks of backups: `2026-W10/`, `2026-W11/`, `2026-W12/`. The listings below are taken on Sunday 22 March, after that night's backup: `2026-W12` is the current week, and `2026-W10` and `2026-W11` have ended.
 
 #### What Happens Each Day
 
@@ -1022,7 +1131,7 @@ The same pattern repeats every week. vmbackup makes one decision per day based o
 
 | Day | VM State | vmbackup Action | Files Created |
 |-----------|----------|---------------------------------------------|------------------------------|
-| Monday | Online | New week → new period directory → **FULL** | `vda.full.data`, restore point 0 |
+| Monday | Online | New week → last week's chain archived into its `.archives/` → new period directory → **FULL** | `vda.full.data`, restore point 0 |
 | Tuesday | Online | Chain continues → **incremental** | `vda.inc.virtnbdbackup.1.data`, restore point 1 |
 | Wednesday | Offline | Disk changed (clean shutdown). Archive Mon/Tue chain → **COPY** | `vda.copy.data` |
 | Thursday | Offline | VM was started, modified, shut down. Archive Wed copy → **COPY** | `vda.copy.data` |
@@ -1057,34 +1166,47 @@ my-vm/2026-W10/
 └── my-vm.cpt
 ```
 
-Each of the three weeks (`2026-W10`, `2026-W11`, `2026-W12`) has the same structure.
+That is the week's folder on Sunday night. At the VM's first backup of the next week (Monday), vmbackup archives the Fri/Sat/Sun chain into the same `.archives/`, so a week that has ended holds only archived chains:
+
+```
+my-vm/2026-W10/
+└── .archives/
+    ├── chain-2026-03-04/               ← Mon/Tue chain (archived Wednesday)
+    ├── chain-2026-03-05/               ← Wed copy (archived Thursday)
+    ├── chain-2026-03-06/               ← Thu copy (archived Friday)
+    └── chain-2026-03-09/               ← Fri/Sat/Sun chain (archived Monday 9 March, the first backup of 2026-W11)
+        ├── vda.full.data               ← Friday's full
+        ├── vda.inc.virtnbdbackup.1.data ← Saturday
+        ├── vda.inc.virtnbdbackup.2.data ← Sunday
+        ├── checkpoints/
+        └── my-vm.cpt
+```
+
+On 22 March, `2026-W10` and `2026-W11` look like this. Only the current week, `2026-W12`, still has a chain directly in its folder, with the structure shown above. `--period` restores a chain lying directly in a period folder, so a week that has ended is restored by its archived chain's path.
 
 #### Listing Restore Points
 
 ```bash
-# Show current chain restore points for the latest week
+# Show every week's restore points, each with its archived chains
 sudo vmrestore --list-restore-points my-vm
 
 # Show restore points for a specific week
 sudo vmrestore --list-restore-points my-vm --period 2026-W10
 ```
 
-Example output for `--period 2026-W10`:
+Example output for `--period 2026-W10`, on 22 March:
 
 ```
 Restore Points: my-vm
 
   ── 2026-W10 ──
   Directory: /mnt/vm-backups/my-vm/2026-W10
-  Type: incremental
+  Type: unknown
 
   Restore Point   Date                 Type            Disk(s)
   ──────────────────────────────────────────────────────────────────────
-  0               2026-03-06 22:00:01  FULL (base)     vda
-  1               2026-03-07 22:00:01  Incremental     vda
-  2               2026-03-08 22:00:01  Incremental     vda
   ──────────────────────────────────────────────────────────────────────
-  Total: 3
+  Total: 0
 
   Archived Chains:
     chain-2026-03-04                 1.2G  incremental  [vda]
@@ -1108,19 +1230,31 @@ Restore Points: my-vm
   0               2026-03-05 22:00:01  COPY (offline)  vda          ← Thursday
   ──────────────────────────────────────────────────────────────────────
   Total: 1
+
+    chain-2026-03-09                 1.3G  incremental  [vda]
+  Restore Point   Date                 Type            Disk(s)
+  ──────────────────────────────────────────────────────────────────────
+  0               2026-03-06 22:00:01  FULL (base)     vda          ← Friday
+  1               2026-03-07 22:00:01  Incremental     vda          ← Saturday
+  2               2026-03-08 22:00:01  Incremental     vda          ← Sunday
+  ──────────────────────────────────────────────────────────────────────
+  Total: 3
 ```
 
 **Reading this output:**
-- The 3 current restore points are from the Fri/Sat/Sun chain.
-- Restore point 0 = Friday (FULL base), 1 = Saturday, 2 = Sunday.
-- Three archived chains are also available for earlier days of the week.
+- The week has ended, so its folder holds no restore points of its own (`Type: unknown`, `Total: 0`): Monday's backup, the first of `2026-W11`, archived the Fri/Sat/Sun chain as `chain-2026-03-09`.
+- In `chain-2026-03-09`, restore point 0 = Friday (FULL base), 1 = Saturday, 2 = Sunday.
+- The three other archived chains hold the earlier days of the week.
+- A chain's path is the `Directory:` shown followed by `/.archives/` and the chain's name — here `/mnt/vm-backups/my-vm/2026-W10/.archives/chain-2026-03-09`. That path is what you pass to `--vm`.
+- No chain here carries `⚠ DIFFERENT MACHINE`: every chain in this week was backed up from the same machine. An archived chain backed up from a different machine that had this VM's name would carry that mark at the end of its row, with a reason line under it, and the period's own chain would get a `⚠ DIFFERENT MACHINE:` line in its block (see [Chains from a different machine](#chains-from-a-different-machine)).
 
 #### Restore Examples
 
 ##### Restore to Sunday (latest — the default)
 
 ```bash
-sudo vmrestore --vm my-vm --period 2026-W10 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/2026-W10/.archives/chain-2026-03-09 \
   --restore-path /var/lib/libvirt/images
 ```
 
@@ -1128,10 +1262,11 @@ No `--restore-point` needed — `latest` is the default and applies all restore 
 
 ##### Restore to Saturday (Week 1, Day 6)
 
-Saturday is restore point 1 in the current Fri/Sat/Sun chain:
+Saturday is restore point 1 in the Fri/Sat/Sun chain, `chain-2026-03-09`:
 
 ```bash
-sudo vmrestore --vm my-vm --period 2026-W10 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/2026-W10/.archives/chain-2026-03-09 \
   --restore-point 1 --restore-path /var/lib/libvirt/images
 ```
 
@@ -1208,7 +1343,7 @@ Thursday of week 2 is a copy backup archived on Friday of W11. List the archives
 sudo vmrestore --list-restore-points my-vm --period 2026-W11
 ```
 
-The output shows the current chain's restore points and the archived chains. Find the archive for Thursday (`chain-2026-03-13`), then list its contents:
+The week has ended, so the output shows no restore points in the folder itself and lists the week's four archived chains. Find the archive for Thursday (`chain-2026-03-13`), then list its contents:
 
 ```bash
 sudo vmrestore --list-restore-points \
@@ -1239,10 +1374,11 @@ sudo vmrestore \
 
 ##### Restore Week 2 Fully (Latest State of W11)
 
-This restores the current chain in `2026-W11/` at its latest restore point (Sunday of W11):
+W11's last chain (Fri/Sat/Sun) was archived by the first backup of W12, on Monday 16 March, as `chain-2026-03-16`. Restore it at its latest restore point (Sunday of W11):
 
 ```bash
-sudo vmrestore --vm my-vm --period 2026-W11 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/2026-W11/.archives/chain-2026-03-16 \
   --restore-path /var/lib/libvirt/images
 ```
 
@@ -1262,7 +1398,8 @@ sudo vmrestore --vm my-vm --period 2026-W12 \
 Any of the above can be a clone by adding `--name`:
 
 ```bash
-sudo vmrestore --vm my-vm --period 2026-W10 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/2026-W10/.archives/chain-2026-03-09 \
   --name my-vm-clone --restore-path /var/lib/libvirt/images-clone
 ```
 
@@ -1271,15 +1408,23 @@ sudo vmrestore --vm my-vm --period 2026-W10 \
 Preview what vmrestore would do without executing:
 
 ```bash
-sudo vmrestore --vm my-vm --period 2026-W10 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/2026-W10/.archives/chain-2026-03-09 \
   --restore-path /var/lib/libvirt/images --dry-run
 ```
 
 ##### Verify Backup Integrity Before Restoring
 
 ```bash
-sudo vmrestore --verify my-vm --period 2026-W10
+# The current week's chain
+sudo vmrestore --verify my-vm --period 2026-W12
+
+# An archived chain: give its path as --backup-path
+sudo vmrestore --verify my-vm \
+  --backup-path /mnt/vm-backups/my-vm/2026-W10/.archives/chain-2026-03-09
 ```
+
+`--verify` checks the backup files lying directly in the folder it reads, so `--period` reaches only a week whose chain is still in its folder. With `--backup-path` set to an archived chain, vmrestore logs an ERROR about the catalogue and records nothing (see [9.13](#913-verify-and-dump)); the check itself is not affected.
 
 #### Multiple Backups in a Single Day
 
@@ -1293,7 +1438,7 @@ If vmbackup runs more than once on the same day (manual run or unplanned re-exec
 
 #### Key Difference from Weekly
 
-With daily rotation, **every day is a new period**. Each day gets its own directory. Since vmbackup runs once per day and the period changes daily, there are **no incremental chains** — each day contains exactly one independent backup (either a FULL or a COPY). There are no `.archives/` directories.
+With daily rotation, **every day is a new period**. Each day gets its own directory. Since vmbackup runs once per day and the period changes daily, there are **no incremental chains** — each day contains exactly one independent backup (either a FULL or a COPY). Each day's run first archives the previous day's backup into that day's own `.archives/` (the period boundary), so only the current day's backup lies directly in its directory.
 
 #### What Happens Each Day
 
@@ -1312,22 +1457,34 @@ With daily rotation, **every day is a new period**. Each day gets its own direct
 ```
 my-vm/
 ├── 20260302/                  ← Monday
-│   └── vda.full.data
+│   └── .archives/
+│       └── chain-2026-03-03/  ← archived by Tuesday's backup
+│           └── vda.full.data
 ├── 20260303/                  ← Tuesday
-│   └── vda.full.data
+│   └── .archives/
+│       └── chain-2026-03-04/
+│           └── vda.full.data
 ├── 20260304/                  ← Wednesday (offline)
-│   └── vda.copy.data
+│   └── .archives/
+│       └── chain-2026-03-05/
+│           └── vda.copy.data
 ├── 20260305/                  ← Thursday (offline)
-│   └── vda.copy.data
+│   └── .archives/
+│       └── chain-2026-03-06/
+│           └── vda.copy.data
 ├── 20260306/                  ← Friday
-│   └── vda.full.data
+│   └── .archives/
+│       └── chain-2026-03-07/
+│           └── vda.full.data
 ├── 20260307/                  ← Saturday
-│   └── vda.full.data
-└── 20260308/                  ← Sunday
+│   └── .archives/
+│       └── chain-2026-03-08/
+│           └── vda.full.data
+└── 20260308/                  ← Sunday (the current day)
     └── vda.full.data
 ```
 
-Each directory is independent. No chains, no archives, no restore point numbering.
+Each day's backup is independent: one restore point, no incremental chain. Every day but the current one holds its backup in `.archives/chain-<date>/`, dated by the next day's backup, which archived it.
 
 #### Listing Restore Points
 
@@ -1346,8 +1503,15 @@ Restore Points: my-vm
 
   ── 20260303 ──
   Directory: /mnt/vm-backups/my-vm/20260303
-  Type: full
+  Type: unknown
 
+  Restore Point   Date                 Type            Disk(s)
+  ──────────────────────────────────────────────────────────────────────
+  ──────────────────────────────────────────────────────────────────────
+  Total: 0
+
+  Archived Chains:
+    chain-2026-03-04                 1.1G  full  [vda]
   Restore Point   Date                 Type            Disk(s)
   ──────────────────────────────────────────────────────────────────────
   0               2026-03-03 22:00:01  FULL (only)     vda
@@ -1355,14 +1519,15 @@ Restore Points: my-vm
   Total: 1
 ```
 
-One restore point. No archives.
+One restore point, in the day's archived chain.
 
 #### Restore Examples
 
 ##### Restore Tuesday
 
 ```bash
-sudo vmrestore --vm my-vm --period 20260303 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/20260303/.archives/chain-2026-03-04 \
   --restore-path /var/lib/libvirt/images
 ```
 
@@ -1371,7 +1536,8 @@ No `--restore-point` needed — there's only one backup per day.
 ##### Restore Wednesday (Offline Copy)
 
 ```bash
-sudo vmrestore --vm my-vm --period 20260304 \
+sudo vmrestore \
+  --vm /mnt/vm-backups/my-vm/20260304/.archives/chain-2026-03-05 \
   --restore-path /var/lib/libvirt/images
 ```
 
@@ -1465,7 +1631,7 @@ my-vm/202603/
 #### Listing Restore Points
 
 ```bash
-# Current month (auto-detected as latest period)
+# Every month, newest first, each with its archived chains
 sudo vmrestore --list-restore-points my-vm
 
 # Specific month
@@ -1473,6 +1639,8 @@ sudo vmrestore --list-restore-points my-vm --period 202603
 ```
 
 Output shows 16 restore points in the current chain (Mar 16–31) plus 5 archived chains from earlier in the month.
+
+The `--period 202603` commands below work while March is the current month, as on 31 March here. At the VM's first backup in April, the Mar 16–31 chain is archived as well, as `202603/.archives/chain-2026-04-01/`, and from then on it is restored by that path, like the archived chains below.
 
 #### Restore Examples
 
@@ -1682,6 +1850,8 @@ sudo vmrestore \
   --restore-point 2 --restore-path /var/lib/libvirt/images
 ```
 
+With `ACCUMULATE_RETAIN_POINTS` set, retention removes the oldest archived chains, and a restore by path does not stop it: see [Accumulate Safety Limits](#accumulate-safety-limits).
+
 ##### Restore to Day 6 (Offline Copy)
 
 List the archive:
@@ -1715,13 +1885,15 @@ sudo vmrestore \
 
 #### Accumulate Safety Limits
 
-If the chain grows past 365 restore points (configurable), vmbackup automatically archives the chain and starts fresh. This prevents unbounded chain growth.
+When the chain holds 365 restore points (`ACCUMULATE_HARD_LIMIT`, configurable), the next backup archives it into `.archives/` and starts fresh with a full backup. This prevents unbounded chain growth.
+
+Archived chains are kept for as long as the VM exists, unless `ACCUMULATE_RETAIN_POINTS` is set (it ships unset). With it set, retention caps the restore points the VM keeps in total, live chain and archived chains together: beyond the cap it removes whole archived chains, oldest first, and never the live chain (see [Accumulate Archive Retention](vmbackup.md#accumulate-archive-retention)). So an archived chain listed today can be gone after a later backup run. A restore that names an archived chain by its path does not lock it against retention: with the cap set, restore from an archived chain outside the backup window, or copy the chain aside first and restore from the copy.
 
 #### When Accumulate Makes Sense
 
 - Long-running appliance VMs that rarely go offline.
 - VMs where period-based organisation isn't meaningful.
-- Maximum storage efficiency — one chain covers the entire history.
+- Maximum storage efficiency — one long chain, archived only when it reaches `ACCUMULATE_HARD_LIMIT` or an on/off cycle breaks it.
 - Trade-off: very long chains take longer to restore (hundreds of incrementals to replay).
 
 #### Multiple Backups in a Single Day
@@ -1735,12 +1907,13 @@ If vmbackup runs more than once on the same day, the second run adds another inc
 | What you want | Command |
 |---------------------------------------------------|---------|
 | Restore to the latest state of the latest period | `sudo vmrestore --vm my-vm --restore-path /path` |
-| Restore a specific period's latest state | Add `--period 2026-W10` |
+| Restore the current period, or another period whose chain is still in its folder | Add `--period 2026-W12` |
+| Restore a period that has ended | Use `--vm /full/path/to/<period>/.archives/chain-YYYY-MM-DD` (its chains are archived; `--list-restore-points` shows them) |
 | Restore a specific restore point within a chain | Add `--restore-point 3` |
 | Restore from an archived chain | Use `--vm /full/path/to/.archives/chain-YYYY-MM-DD` |
 | Clone instead of DR | Add `--name clone-name` |
 | Preview without executing | Add `--dry-run` |
-| Verify backup integrity first | `sudo vmrestore --verify my-vm --period 2026-W10` |
+| Verify backup integrity first | `sudo vmrestore --verify my-vm` (newest period); for an archived chain add `--backup-path /full/path/to/.archives/chain-YYYY-MM-DD` |
 
 ---
 ## 11. TPM and BitLocker Restore
@@ -1796,8 +1969,10 @@ If the NVRAM file is missing after restore:
 # Check what path the VM expects
 sudo virsh dumpxml my-vm | grep nvram
 
-# Copy from backup (bare-named copy is the latest state)
-sudo cp /mnt/backups/vm/my-vm/20260303/my-vm_VARS.fd \
+# Copy from backup (bare-named copy is the latest state), from the folder of the
+# chain you restored: the current period's folder, or for an ended period its
+# archived chain, as here
+sudo cp /mnt/backups/vm/my-vm/20260303/.archives/chain-2026-03-04/my-vm_VARS.fd \
   /var/lib/libvirt/qemu/nvram/my-vm_VARS.fd
 sudo chown libvirt-qemu:libvirt-qemu /var/lib/libvirt/qemu/nvram/my-vm_VARS.fd
 ```
@@ -1823,16 +1998,19 @@ ls /usr/share/OVMF/OVMF_CODE_4M.ms.fd
 # Verify checksums for a VM's latest period
 sudo vmrestore --verify my-vm
 
-# Verify a specific period
-sudo vmrestore --verify my-vm --period 2026-W09
+# Verify an archived chain (every chain of a period that has ended is archived)
+sudo vmrestore --verify my-vm \
+  --backup-path /mnt/backups/vm/my-vm/2026-W09/.archives/chain-2026-03-02
 ```
+
+`--period` reaches only a period whose chain is still in its folder. With `--backup-path` set to an archived chain, vmrestore logs an ERROR about the catalogue and records nothing (see [9.13](#913-verify-and-dump)); the check itself is not affected.
 
 Runs `virtnbdrestore -o verify`, which recomputes adler32 checksums and compares them against the `.data.chksum` files. Any mismatch is reported.
 
 ### Metadata Dump
 
 ```bash
-sudo vmrestore --dump my-vm --period 2026-W09
+sudo vmrestore --dump my-vm
 ```
 
 Outputs JSON metadata including virtual disk size, data size, checkpoint names, dates, and compression details. Useful for confirming what's in a backup before restoring.
@@ -1867,19 +2045,19 @@ sudo virsh domdisplay {vm-name}   # get VNC/SPICE display URL
 
 Or open virt-manager and check the console.
 
-#### 2. Clean Stale Checkpoint Metadata
+#### 2. Let the Next Backup Start a New Chain
 
-The restored VM inherits checkpoint metadata from the backup. These checkpoints don't match the restored disk state.
+A DR restore leaves the VM with no checkpoints in libvirt (an existing definition is undefined together with its checkpoint metadata), while the VM's backup folder still holds the chain the restored disks came from. That chain cannot be continued. A clone backs up into a new folder of its own, so its first backup is a FULL under every setting.
 
-By default, vmbackup handles this automatically — its `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION` setting (default: `yes`) archives the old chain and starts a fresh FULL on the next backup run. No manual cleanup is needed.
+By default, vmbackup handles this automatically — its `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION` setting (default: `yes`) archives the old chain and starts a fresh FULL on the next backup run. No manual cleanup is needed. When the catalogue shows the restore, finished and not a dry run, ending after the VM's last backup, that backup logs a WARN, `Missing QEMU checkpoints are expected on the first backup after the restore of <date>: starting a new chain`, in place of the ERROR `STALE CHECKPOINT DETECTED`.
 
-If auto-recovery has been disabled (`warn`), you must clean the stale checkpoints manually or the next backup will fail with "bitmap already exists" errors:
+With `warn` or `no`, the next backup also goes ahead by itself when the VM is shut off at that backup, and when it is the first backup of a new period. A backup of the running VM in the same period is refused (`STALE CHECKPOINT DETECTED`, `CHECKPOINT CORRUPTION RECOVERY REQUIRED`). To avoid that, back the VM up before you start it, or set the value to `yes`:
 
 ```bash
-for cp in $(sudo virsh checkpoint-list {vm-name} --name 2>/dev/null); do
-  sudo virsh checkpoint-delete {vm-name} --checkpointname "$cp" --metadata
-done
+sudo vmbackup --run --vm {vm-name}
 ```
+
+After an in-place disk restore (`--disk`) the VM keeps its checkpoints: see [Checkpoint Chain Invalidation](#checkpoint-chain-invalidation).
 
 #### 3. Re-Add CD-ROM Drives
 
@@ -1973,6 +2151,20 @@ vmrestore cannot find a data directory containing `.data` files. Common causes:
 sudo vmrestore --list-restore-points my-vm
 ```
 
+### "No backup data files in: …"
+
+The period folder vmrestore picked holds no chain of its own. That is normal for a period that has ended: at the VM's first backup of the next period, vmbackup archives the period's chain into the folder's `.archives/`. You get it with `--period` naming such a period, and without `--period` when no period folder holds a chain of its own — for example for a VM that has stayed shut off, disks unchanged, since its last period ended. List the archived chains and restore one by its path:
+
+```bash
+sudo vmrestore --list-restore-points my-vm
+sudo vmrestore --vm /mnt/backups/vm/my-vm/2026-W10/.archives/chain-2026-03-09 \
+  --restore-path /var/lib/libvirt/images
+```
+
+### "Another vmbackup or vmrestore is already running" With Nothing Running
+
+vmrestore could not create its lock file, because the backup location is read-only or full. Point `STATE_DIR` at a writable folder (`sudo env STATE_DIR=/root/vmrestore-state vmrestore ...`); for an archived chain of a VM that was shut off, copy the chain to a writable disk and restore from the copy. See [Known Issues](README.md#restoring-from-a-location-that-cannot-be-written-to-refused-as-already-running).
+
 ### Pre-Flight Free Space Check
 
 vmrestore automatically checks destination free space before restoring:
@@ -2001,7 +2193,7 @@ This is expected resilience, not an error. On a full restore vmrestore first ask
 
 ### "Bitmap already exists" on First Backup After Restore
 
-This means vmbackup's `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION` has been set to `warn`. Clean stale checkpoint metadata (see [section 14 step 2](#2-clean-stale-checkpoint-metadata)) or re-enable auto-recovery (the default).
+The backup engine reports this when a disk image still carries a dirty bitmap whose checkpoint metadata is gone — for example after the checkpoints were deleted by hand with `virsh checkpoint-delete … --metadata`. When vmbackup starts a new chain itself it clears the old checkpoints and, on a running VM, their bitmaps; [section 14 step 2](#2-let-the-next-backup-start-a-new-chain) says when it does that after a restore under each value of `ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION`. With `warn` or `no`, a VM backed up while running in the same period as the restore is not cleared: back it up before you start it, or re-enable auto-recovery (`yes`, the default).
 
 ### Restored VM Won't Boot (UEFI/TPM)
 
@@ -2054,17 +2246,20 @@ sudo vmrestore --vm my-vm --restore-path /tmp/test --dry-run
 # List all VMs with backup info
 sudo vmrestore --list
 
-# List restore points for a VM (auto-resolves latest period)
+# List restore points for a VM (every period, each with its archived chains)
 sudo vmrestore --list-restore-points my-vm
 
 # List restore points for a specific period
 sudo vmrestore --list-restore-points my-vm --period 2026-W09
 
-# Verify backup checksums
-sudo vmrestore --verify my-vm --period 20260303
+# Verify backup checksums (the newest period's chain)
+sudo vmrestore --verify my-vm
+
+# Verify an archived chain (logs an ERROR about the catalogue; the check is unaffected)
+sudo vmrestore --verify my-vm --backup-path /mnt/backups/vm/my-vm/20260303/.archives/chain-2026-03-04
 
 # Dump backup metadata (JSON)
-sudo vmrestore --dump my-vm --period 2026-W10
+sudo vmrestore --dump my-vm
 
 # Review restore history (via the shared catalogue)
 sudo vmbackup --status --restores
@@ -2076,8 +2271,8 @@ sudo vmbackup --status --restores
 # Latest state — rebuild the VM with original identity
 sudo vmrestore --vm my-vm --restore-path /var/lib/libvirt/images
 
-# Specific period — recover from a particular date
-sudo vmrestore --vm my-vm --period 20260302 \
+# A day that has ended — recover from its archived chain
+sudo vmrestore --vm /mnt/backups/vm/my-vm/20260302/.archives/chain-2026-03-03 \
   --restore-path /var/lib/libvirt/images
 
 # Replace existing VM definition
@@ -2109,7 +2304,7 @@ sudo vmrestore --vm my-vm --restore-point full \
 ```bash
 # Path-aware --vm (backup path embedded in argument)
 sudo vmrestore --vm /mnt/backups/vm/my-vm \
-  --period 20260302 --restore-path /tmp/restore
+  --restore-path /tmp/restore
 
 # Restore from archived chain
 sudo vmrestore \
@@ -2144,18 +2339,16 @@ sudo vmrestore --vm my-vm --restore-path /tmp/restore --dry-run
 ### Post-Restore
 
 ```bash
+# Only if vmbackup's auto-recovery is set to warn or no: back the VM up before
+# you start it, so its next backup starts a new chain (see section 14 step 2)
+sudo vmbackup --run --vm {vm-name}
+
 # Start restored VM
 sudo virsh start {vm-name}
 
 # Verify
 sudo virsh domblklist {vm-name}
 sudo virsh domdisplay {vm-name}
-
-# Clean stale checkpoints (only needed if vmbackup auto-recovery is disabled)
-# By default, vmbackup handles this automatically on the next backup run
-for cp in $(sudo virsh checkpoint-list {vm-name} --name 2>/dev/null); do
-  sudo virsh checkpoint-delete {vm-name} --checkpointname "$cp" --metadata
-done
 ```
 
 ---
@@ -2181,7 +2374,7 @@ Symmetric with `vmbackup` — the same number means the same category in both to
 
 ---
 
-*vmrestore 0.6.1 — ships in the unified [vmbackup](https://github.com/doutsis/vmbackup) package*
+*vmrestore 0.6.3 — ships in the unified [vmbackup](https://github.com/doutsis/vmbackup) package*
 
 <p align="center">
   <img src="docs/vibe-coded.png" alt="Vibe Coded" />

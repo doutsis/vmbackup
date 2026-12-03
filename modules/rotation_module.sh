@@ -93,6 +93,10 @@ load_rotation_config() {
         }
         # Re-normalize BACKUP_PATH trailing slash (config file may not have it)
         [[ -n "$BACKUP_PATH" && "$BACKUP_PATH" != */ ]] && BACKUP_PATH="${BACKUP_PATH}/"
+        # Re-derive the runtime policy with the module-scope bridge expression
+        # (keep the two identical): that line ran once, at source time, so its
+        # result depended on whether the caller had sourced this config first.
+        BACKUP_ROTATION_POLICY="${DEFAULT_ROTATION_POLICY:-${BACKUP_ROTATION_POLICY:-monthly}}"
         log_config_event "config_loaded" "$main_config" "" \
             "BACKUP_ROTATION_POLICY" "$BACKUP_ROTATION_POLICY" "" "all_vms" "load_rotation_config"
         log_config_event "config_loaded" "$main_config" "" \
@@ -150,9 +154,108 @@ load_rotation_config() {
 # CORE ROTATION FUNCTIONS
 #################################################################################
 
+# Safe default for an unrecognised configured rotation policy (OBS-09).
+# accumulate is the only policy whose backup dir is the VM root. Before this
+# check existed, a VM with an unrecognised policy was backed up there too, so
+# falling back to accumulate keeps its backups under the same directory.
+# A function, not a variable: config is sourced into the live shell, where one
+# stray NAME=value line could reassign a variable.
+_rotation_policy_safe_default() {
+    echo "accumulate"
+}
+
+# Run identity for the policy-warning store: the vmbackup pid ($$ stays the
+# main shell's pid inside command substitution), that process's start time and
+# the kernel boot id, so no two runs share a store, even across reboots.
+# Returns: pid.starttime.boot_id on stdout; 1 if unreadable
+_policy_warn_runid() {
+    local proc_stat boot_id
+    local -a fields
+    read -r proc_stat < "/proc/$$/stat" || return 1
+    # comm (field 2) may contain spaces and parens, so split after its closing
+    # ") "; starttime (field 22) is then the 20th field.
+    read -r -a fields <<< "${proc_stat##*) }"
+    read -r boot_id < /proc/sys/kernel/random/boot_id || return 1
+    [[ "${fields[19]}" =~ ^[0-9]+$ && "$boot_id" =~ ^[0-9a-f-]+$ ]] || return 1
+    echo "$$.${fields[19]}.${boot_id}"
+}
+
+# Path of the per-run marker directory for _policy_warn_once; deriving it
+# creates nothing. Base: ROTATION_POLICY_WARN_DIR, else TMPDIR, else /tmp;
+# never under BACKUP_PATH, whose live files are replicated mid-run.
+# Returns: store path on stdout; 1 if underivable or under BACKUP_PATH
+_policy_warn_store_path() {
+    local base="${ROTATION_POLICY_WARN_DIR:-${TMPDIR:-/tmp}}"
+    local runid cbase cbackup
+    runid=$(_policy_warn_runid) || return 1
+    cbase=$(readlink -m -- "$base") || return 1
+    if [[ -n "${BACKUP_PATH:-}" ]]; then
+        cbackup=$(readlink -m -- "$BACKUP_PATH") || return 1
+        [[ "$cbase" == "$cbackup" || "$cbase" == "${cbackup%/}"/* ]] && return 1
+    fi
+    echo "${cbase%/}/vmbackup-policywarn.${runid}"
+}
+
+# Whether a policy-warning store may be trusted: a directory, not a symlink to
+# one, that we own and can write. vmbackup runs as root without PrivateTmp and
+# the store name is predictable, so this is checked before every use.
+# Args: $1 - store path
+# Returns: 0 if usable, 1 otherwise
+_policy_warn_store_usable() {
+    [[ -d "$1" && ! -L "$1" && -O "$1" && -w "$1" ]]
+}
+
+# Report an unrecognised rotation policy once per (scope, VM) per run.
+# Callers reach get_vm_rotation_policy through command substitution, whose
+# subshell loses any in-memory flag, so "already reported" is a marker file in
+# the per-run store, named base64 of the key in the filename-safe alphabet
+# (a / cannot appear in a file name). The store and marker are created only
+# once LOG_FILE is seen to grow across the log_error call: log_error's rc
+# reflects its stderr echo, not the file append. Growth is a proxy, not proof,
+# as a background replication subshell may append to the same log meanwhile.
+# Without that receipt, or with an unusable store or marker, nothing is
+# created and the next lookup reports again: degraded, never suppressed.
+# Args: $1 - scope (vm|run), $2 - VM name (empty for run), $3 - message
+# Returns: 0 always
+_policy_warn_once() {
+    local scope="$1" vm_name="$2" message="$3"
+    local store name marker="" size_before="" size_after
+    if store=$(_policy_warn_store_path) \
+        && name=$(printf '%s' "${scope}:${vm_name}" | base64 -w0 | tr -- '+/' '-_') \
+        && [[ -n "$name" ]]; then
+        marker="${store}/${name}"
+        # Consult only: nothing is created before the report is logged.
+        _policy_warn_store_usable "$store" \
+            && [[ -f "$marker" && ! -L "$marker" && -O "$marker" ]] \
+            && return 0
+    fi
+    # stat -L: measure the file the log append writes to, even via a symlink.
+    [[ -n "$marker" && -n "${LOG_FILE:-}" ]] \
+        && size_before=$(stat -L -c %s -- "$LOG_FILE" 2>/dev/null)
+    log_error "rotation_module.sh" "get_vm_rotation_policy" "$message"
+    [[ "$size_before" =~ ^[0-9]+$ ]] || return 0
+    size_after=$(stat -L -c %s -- "$LOG_FILE" 2>/dev/null)
+    [[ "$size_after" =~ ^[0-9]+$ && "$size_after" -gt "$size_before" ]] || return 0
+    # -p: the store already exists once this run has reported. -m gives 0700 to
+    # the store alone, and only if this call creates it (parents that -p creates
+    # get the umask mode); mkdir -p also succeeds on an existing symlink to a
+    # directory. Hence the re-validation before the marker is written.
+    # shellcheck disable=SC2174
+    mkdir -p -m 0700 -- "$store" 2>/dev/null || return 0
+    _policy_warn_store_usable "$store" || return 0
+    # Create the marker only where nothing exists yet, never through a symlink;
+    # noclobber makes the create exclusive.
+    if [[ ! -e "$marker" && ! -L "$marker" ]]; then
+        ( set -o noclobber; : > "$marker" ) 2>/dev/null
+    fi
+    return 0
+}
+
 # Get rotation policy for a VM
 # Args: $1 - VM name
-# Returns: Policy string (daily|weekly|monthly|accumulate|never)
+# Returns: Policy string (daily|weekly|monthly|accumulate|never), one line, rc 0.
+#          This is the EFFECTIVE policy: an unrecognised configured value is
+#          reported and replaced by _rotation_policy_safe_default.
 get_vm_rotation_policy() {
     local vm_name="$1"
     
@@ -174,14 +277,100 @@ get_vm_rotation_policy() {
     
     # Check per-VM override (safely handle unset associative array key)
     if [[ -v "VM_POLICY[$vm_name]" && -n "${VM_POLICY[$vm_name]}" ]]; then
-        echo "${VM_POLICY[$vm_name]}"
+        local _configured="${VM_POLICY[$vm_name]}"
+        if is_known_rotation_policy "$_configured"; then
+            echo "$_configured"
+            return 0
+        fi
+        local _q_value _fallback
+        _fallback=$(_rotation_policy_safe_default)
+        printf -v _q_value '%q' "$_configured"
+        _policy_warn_once "vm" "$vm_name" \
+            "Unrecognised rotation policy ${_q_value} configured for VM '$vm_name'; its backups are taken under the safe default '${_fallback}'"
+        echo "$_fallback"
         return 0
     fi
     
     # Return default policy
-    log_debug "rotation_module.sh" "get_vm_rotation_policy" \
-        "VM '$vm_name' using default policy: ${BACKUP_ROTATION_POLICY:-monthly}"
-    echo "${BACKUP_ROTATION_POLICY:-monthly}"
+    local _default="${BACKUP_ROTATION_POLICY:-monthly}"
+    if is_known_rotation_policy "$_default"; then
+        log_debug "rotation_module.sh" "get_vm_rotation_policy" \
+            "VM '$vm_name' using default policy: $_default"
+        echo "$_default"
+        return 0
+    fi
+    local _q_default _fallback
+    _fallback=$(_rotation_policy_safe_default)
+    printf -v _q_default '%q' "$_default"
+    _policy_warn_once "run" "" \
+        "Unrecognised default rotation policy ${_q_default} configured for this instance; it applies to every VM without a valid per-VM override or an exclusion, whose backups are taken under the safe default '${_fallback}'"
+    echo "$_fallback"
+    return 0
+}
+
+# Judge the rotation policy CONFIGURED for a VM, before any fallback.
+# get_vm_rotation_policy replaces an unrecognised value with the safe default,
+# which keeps backups running but must never license deleting them: retention
+# and prune judge the raw value here and touch nothing when it is refused.
+# Walks the same precedence as get_vm_rotation_policy (empty name, exclusion
+# pattern, per-VM override, instance default); change the two together.
+# get_current_month (vmbackup_integration.sh) repeats only the per-VM override
+# test, to tell whether a VM has a policy of its own; change it with them.
+# Args: $1 - VM name
+# Returns: the raw configured value on stdout (no trailing newline), nothing on
+#          stderr; rc 0 if known, 1 if not, 127 if is_known_rotation_policy is
+#          not defined (validation unavailable). Callers append a sentinel
+#          inside the capture: $(...) strips trailing newlines, which would
+#          misreport a refused value such as $'weekly\n' as "weekly".
+vm_configured_policy_is_known() {
+    local vm_name="$1"
+    local raw origin
+    if [[ -z "$vm_name" ]]; then
+        raw="monthly"; origin="empty_vm_name_fallback"
+    else
+        local pattern matched=""
+        for pattern in "${EXCLUDE_PATTERNS[@]:-}"; do
+            [[ -z "$pattern" ]] && continue
+            # shellcheck disable=SC2053
+            if [[ "$vm_name" == $pattern ]]; then
+                matched="$pattern"
+                break
+            fi
+        done
+        if [[ -n "$matched" ]]; then
+            raw="never"; origin="exclude_pattern:${matched}"
+        elif [[ -v "VM_POLICY[$vm_name]" && -n "${VM_POLICY[$vm_name]}" ]]; then
+            raw="${VM_POLICY[$vm_name]}"; origin="vm_overrides.conf"
+        else
+            raw="${BACKUP_ROTATION_POLICY:-monthly}"; origin="BACKUP_ROTATION_POLICY"
+        fi
+    fi
+    local _v3p_rc
+    is_known_rotation_policy "$raw" >/dev/null 2>&1
+    _v3p_rc=$?
+    if [[ $_v3p_rc -ne 0 ]]; then
+        local _q_raw
+        printf -v _q_raw '%q' "$raw"
+        log_debug "rotation_module.sh" "vm_configured_policy_is_known" \
+            "VM '$vm_name' configured policy ${_q_raw} (from $origin) failed validation (rc $_v3p_rc)" 2>/dev/null
+    fi
+    printf '%s' "$raw"
+    return "$_v3p_rc"
+}
+
+# Phrase naming why a VM's rotation policy was refused, for refusal messages.
+# Args: $1 - rc of vm_configured_policy_is_known
+#       $2 - the raw configured value it printed
+# Returns: the phrase on stdout (no trailing newline), the value rendered with
+#          printf '%q' like every unrecognised-policy message
+_v3_refusal_phrase() {
+    local _q_value
+    printf -v _q_value '%q' "$2"
+    if [[ "${1:-1}" -eq 127 ]]; then
+        printf '%s' "rotation policy validation is UNAVAILABLE (configured ${_q_value})"
+    else
+        printf '%s' "unrecognised rotation policy ${_q_value}"
+    fi
 }
 
 # Get period ID for a given policy
@@ -487,6 +676,36 @@ calculate_period_age() {
     esac
 
     echo $(( (today - period_date) / 86400 ))
+}
+
+#################################################################################
+# POLICY VALIDATION
+#################################################################################
+
+# Check whether a string is one of the five rotation policies (OBS-09).
+# The single VALIDATION predicate for the known set: membership tests call it,
+# never re-implement it. Adding a policy here is not enough: everything that
+# dispatches on the policy name must be updated with it, or the new name is
+# mishandled there, often silently. That includes case blocks such as
+# get_period_id, is_valid_period_dir, get_retention_limit, calculate_period_age
+# and lib/period.sh::get_vm_periods_for_policy, and the == accumulate / == never
+# tests; grep for the policy names rather than trusting this list.
+# POSIX [ = ] on $1 directly, deliberately: operator config is sourced into the
+# live shell, where a sourced shopt -s nocasematch makes case and [[ == ]]
+# accept "Weekly", and a sourced readonly global sharing a local's name makes
+# local fail and the test read the global. (Guards the comparison against
+# sourced options and attributes, not against deliberate redefinition of
+# commands.)
+# Args: $1 - candidate; pass exactly one QUOTED argument (other counts return 1)
+# Returns: 0 if known, 1 otherwise; no output
+is_known_rotation_policy() {
+    [ "$#" -eq 1 ] || return 1
+    [ "$1" = "daily" ]      && return 0
+    [ "$1" = "weekly" ]     && return 0
+    [ "$1" = "monthly" ]    && return 0
+    [ "$1" = "accumulate" ] && return 0
+    [ "$1" = "never" ]      && return 0
+    return 1
 }
 
 #################################################################################

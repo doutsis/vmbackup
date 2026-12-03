@@ -272,7 +272,7 @@ log_retention_action() {
 #################################################################################
 
 # Log configuration event
-# Args: $1  - event_type (config_loaded|policy_applied|policy_override|policy_changed|
+# Args: $1  - event_type (config_loaded|policy_applied|policy_override|policy_change|
 #                         config_missing|config_error|script_start|script_end|
 #                         audit_start|audit_complete|manifest_rebuilt|state_backup|
 #                         csv_recovered|lock_contention)

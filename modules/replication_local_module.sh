@@ -815,8 +815,8 @@ replicate_batch() {
     
     # Log to SQLite database (parallel to state file). Skip entirely in
     # REPLICATION_DRY_RUN: transport_sync ran rsync --dry-run and transferred
-    # nothing, so a status='success' row here is a fake replica that retention
-    # counts (only status='success' rows unblock deletions).
+    # nothing, so a status='success' row here would report a replication that
+    # never happened.
     if [[ "${REPLICATION_DRY_RUN:-false}" != "true" ]] && type sqlite_is_available &>/dev/null && sqlite_is_available; then
         for dest_name in "${!REPLICATION_DEST_STATUS[@]}"; do
             local status="${REPLICATION_DEST_STATUS[$dest_name]:-unknown}"
@@ -835,8 +835,8 @@ replicate_batch() {
             # DEST_<NAME>_SYNC_MODE here never resolved and every row logged 'mirror'.
             local sync_mode="${REPLICATION_DEST_SYNC_MODE[$dest_name]:-mirror}"
             
-            local run_id
-            run_id=$(sqlite_log_replication_run \
+            # sqlite_log_replication_run prints the new row's id; nothing here reads it.
+            sqlite_log_replication_run \
                 "$dest_name" \
                 "local" \
                 "$transport" \
@@ -854,17 +854,8 @@ replicate_batch() {
                 "${REPLICATION_DEST_TOTAL_BYTES[$dest_name]:-0}" \
                 "${REPLICATION_DEST_SPACE_KNOWN[$dest_name]:-0}" \
                 "${REPLICATION_DEST_THROTTLE[$dest_name]:--1}" \
-                "${REPLICATION_DEST_BWLIMIT[$dest_name]:-}")
+                "${REPLICATION_DEST_BWLIMIT[$dest_name]:-}" >/dev/null
             
-            # Log VMs included in this replication (all backed up VMs)
-            if [[ -n "$run_id" ]] && [[ ${#VM_BACKUP_RESULTS[@]} -gt 0 ]]; then
-                local vm_names=()
-                for result in "${VM_BACKUP_RESULTS[@]}"; do
-                    IFS='|' read -r vm vm_status rest <<< "$result"
-                    [[ "$vm_status" == "SUCCESS" ]] && vm_names+=("$vm")
-                done
-                [[ ${#vm_names[@]} -gt 0 ]] && sqlite_log_replication_vms "$run_id" "$status" "${vm_names[@]}"
-            fi
         done
         log_debug "replication_local_module.sh" "replicate_batch" "SQLite replication runs logged"
     fi

@@ -96,8 +96,10 @@ case "$1" in
                 for _f in "${_dpkg_dist[@]}"; do
                     echo "    diff -u ${_f%.dpkg-dist} $_f"
                 done
-                echo "  Until merged, the running config will use built-in fallbacks"
-                echo "  (behaviour is byte-for-byte identical to the previous version)."
+                echo "  Until merged, settings missing from your file use this"
+                echo "  version's built-in defaults, and behaviour can differ from"
+                echo "  the previous version. What changed is in the changelog:"
+                echo "    https://github.com/doutsis/vmbackup/blob/main/CHANGELOG.md"
                 echo "  See /opt/vmbackup/config/template/vmbackup.conf for the full set."
             fi
 

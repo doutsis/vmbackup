@@ -606,6 +606,30 @@ sqlite_query_recent_restores() {
          ORDER BY start_time DESC;"
 }
 
+# OBS-27: the end time of the newest restore of a VM that finished (status
+# success), was real (not a dry run) and ended after a given moment, for
+# prepare_backup_directory (vmbackup.sh): a restored VM's first backup finds
+# no QEMU checkpoints, and that is expected after a restore.
+# Arguments:
+#   $1 - vm_name
+#   $2 - the moment, in seconds since 1970 (the VM's last backup)
+# Returns: the restore's end_time as stored (UTC, 'YYYY-MM-DD HH:MM:SS'), or
+#          nothing when there is no such restore; 1 when an argument is not
+#          usable or the catalogue is not available
+sqlite_query_restore_after() {
+    local vm_name="${1:-}"
+    local after="${2:-}"
+    [[ -n "$vm_name" && "$after" =~ ^[0-9]+$ ]] || return 1
+    [[ "${SQLITE_MODULE_AVAILABLE:-0}" -eq 1 ]] || return 1
+
+    _sqro "${SQLITE_DB_PATH:-}" \
+        "SELECT end_time FROM restore_sessions
+         WHERE vm_name = '$(_sql_escape "$vm_name")'
+           AND status = 'success' AND dry_run = 0 AND end_time IS NOT NULL
+           AND CAST(strftime('%s', end_time) AS INTEGER) > $after
+         ORDER BY end_time DESC LIMIT 1;"
+}
+
 # Get all VM backup records for a session
 # Arguments:
 #   $1 - session_id (default: current session)
@@ -677,7 +701,8 @@ SQL_EOF
 # Arguments:
 #   $1 - session_id (default: current session)
 # Returns: Pipe-delimited single row:
-#   vms_total|vms_success|vms_failed|vms_skipped|vms_excluded|bytes_total|status
+#   vms_total|vms_success|vms_failed|vms_skipped|vms_excluded|bytes_total|
+#   status|session_type
 sqlite_query_session_summary() {
     local session_id="${1:-$SQLITE_CURRENT_SESSION_ID}"
     # FF-177: numeric-only session_id (rejects empty and non-integer) before it
@@ -696,6 +721,38 @@ SELECT COALESCE(vms_total,0), COALESCE(vms_success,0),
        COALESCE(session_type,'standard')
 FROM sessions
 WHERE id = $session_id;
+SQL_EOF
+}
+
+# Count a session's per-VM records by status (single row). The sessions row
+# holds these numbers only once the session is finalised; the per-VM records
+# hold them at any moment of a run, and they are what the email body's
+# summary shows.
+# Arguments:
+#   $1 - session_id (default: current session)
+# Returns: Pipe-delimited single row:
+#   vms_total|vms_success|vms_failed|vms_skipped|vms_excluded|bytes_written
+#   (vms_failed counts status 'failed' and 'error'; vms_total is the sum of
+#   the four counts; a session with no per-VM record prints 0|0|0|0|0|0)
+sqlite_query_session_vm_counts() {
+    local session_id="${1:-${SQLITE_CURRENT_SESSION_ID:-}}"
+    # FF-177: numeric-only session_id (rejects empty and non-integer) before it
+    # splices into "WHERE session_id = $session_id".
+    [[ "$session_id" =~ ^[0-9]+$ ]] || return 1
+
+    if [[ "${SQLITE_MODULE_AVAILABLE:-0}" -ne 1 ]]; then
+        return 1
+    fi
+
+    _sqro -separator '|' "${SQLITE_DB_PATH:-}" << SQL_EOF
+SELECT COALESCE(SUM(CASE WHEN status IN ('success','failed','error','skipped','excluded') THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status IN ('failed','error') THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN status = 'excluded' THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(bytes_written), 0)
+FROM vm_backups
+WHERE session_id = $session_id;
 SQL_EOF
 }
 
@@ -723,6 +780,65 @@ sqlite_get_last_rotation_policy() {
            AND rotation_policy IS NOT NULL 
            AND rotation_policy != ''
          ORDER BY id DESC LIMIT 1;" 2>/dev/null
+}
+
+# Get the rotation policy of a VM's latest EARLIER run within one config
+# instance, of any status; whether there is such a run; and whether the
+# calling run's own 'excluded' row is written (144/N1: a flip to never is
+# recorded once per transition).
+# Arguments:
+#   $1 - vm_name
+#   $2 - instance: the calling run's config instance, as sessions.instance
+#        records it ("${CONFIG_INSTANCE:-default}")
+#   $3 - session_id (optional, numeric): the calling run's catalogue session
+# Returns: one line "<own>|<found>|<policy>" on stdout:
+#   own    - 1 when $3 is given and the VM has a vm_backups row of that session
+#            with status 'excluded' (the run's own exclusion row), else 0
+#   found  - 1 when the VM has a vm_backups row older than the own row (any
+#            row when own=0) that belongs to instance $2, else 0 (ABSENT: the
+#            instance has no earlier run of the VM). A row whose session is
+#            recorded under ANOTHER instance is skipped; a row with no
+#            sessions row counts as $2's, so a catalogue one instance writes
+#            reads exactly as if unscoped. sqlite_get_vm_accumulate_flip's X
+#            counts the complement (the VM's rows recorded under another
+#            instance) by the same rule; change the two together
+#   policy - that row's rotation_policy: '' when it recorded none (NULL or
+#            empty), and '' when found=0 -- read found to tell them apart
+#   rc 1 when the database is unavailable, $2 is empty or $3 is not numeric;
+#   non-zero when the query fails.
+sqlite_get_last_run_rotation_policy() {
+    local vm_name="${1:-}"
+    local instance="${2:-}"
+    local session_id="${3:-}"
+
+    if [[ "${SQLITE_MODULE_AVAILABLE:-0}" -ne 1 ]]; then
+        return 1
+    fi
+    [[ -n "$instance" ]] || return 1
+    # FF-177 idiom: the session id splices into SQL -- numeric only, or NULL.
+    local sid="NULL"
+    if [[ -n "$session_id" ]]; then
+        [[ "$session_id" =~ ^[0-9]+$ ]] || return 1
+        sid="$session_id"
+    fi
+
+    local esc_vm_name="${vm_name//\'/\'\'}"
+    local esc_instance="${instance//\'/\'\'}"
+    _sqro "${SQLITE_DB_PATH:-}" \
+        "SELECT CASE WHEN o.own_id IS NULL THEN '0|' ELSE '1|' END
+                || COALESCE((SELECT '1|' || COALESCE(p.rotation_policy, '')
+                             FROM vm_backups p
+                             WHERE p.vm_name = '$esc_vm_name'
+                               AND (o.own_id IS NULL OR p.id < o.own_id)
+                               AND NOT EXISTS (SELECT 1 FROM sessions s
+                                               WHERE s.id = p.session_id
+                                                 AND s.instance <> '$esc_instance')
+                             ORDER BY p.id DESC LIMIT 1), '0|')
+         FROM (SELECT (SELECT v.id FROM vm_backups v
+                       WHERE v.vm_name = '$esc_vm_name'
+                         AND v.session_id = $sid
+                         AND v.status = 'excluded'
+                       ORDER BY v.id DESC LIMIT 1) AS own_id) AS o;" 2>/dev/null
 }
 
 # Get database path
@@ -895,7 +1011,8 @@ sqlite_query_previous_config_settings() {
     # Escape the prefix's LIKE metachars, then append a literal '%' wildcard
     # (F-sql862 idiom). '_' in the real prefixes (LOCAL_DEST_ / CLOUD_DEST_) is
     # otherwise LIKE's single-char wildcard; over-match set is empty today,
-    # defensive-by-consistency with the two escaped readers below.
+    # defensive-by-consistency with the escaped reader below
+    # (sqlite_get_last_successful_backup_at).
     _sqro "$SQLITE_DB_PATH" 2>/dev/null << PREV_SETTINGS_SQL
 SELECT setting_name FROM config_events
 WHERE setting_name LIKE REPLACE(REPLACE('$(_sql_escape "$prefix")','%','\%'),'_','\_') || '%' ESCAPE '\'
@@ -920,7 +1037,15 @@ PREV_SETTINGS_SQL
 #   0 success, value on stdout
 #   1 db_path missing or unreadable
 #   2 sqlite3 query failure (stderr suppressed)
-# All take pre-validated string arguments and quote via _sql_escape.
+# sqlite_get_vm_archive_lifecycle_events and sqlite_get_vm_accumulate_flip
+# return 1 only when db_path is empty or not an existing regular file (a
+# directory included); a file that exists but is unreadable or is not a
+# database fails their query and returns 2, so neither returns 1 for an
+# existing but unreadable file.
+# Every string argument is quoted through _sql_escape, so none needs
+# validating first (sqlite_get_backup_vm_names_in_dir takes a raw directory
+# path) - except sqlite_get_vm_accumulate_flip's 4th, a session id inlined
+# unquoted: it must be digits or empty, and anything else returns 2 unread.
 # =============================================================================
 
 # Count chain_health rows for VM/period that are protected (purge_eligible=0).
@@ -938,46 +1063,6 @@ sqlite_get_protected_chain_count() {
     echo "${out:-0}"
 }
 
-# Count successful replication runs (any VM). Used as "is replication
-# configured & ever succeeded?" probe.
-# Args: $1 db_path
-sqlite_get_successful_replication_count() {
-    local db_path="$1"
-    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
-    local out
-    out=$(_sqro "$db_path" \
-        "SELECT COUNT(*) FROM replication_runs WHERE status='success';" 2>/dev/null) || return 2
-    echo "${out:-0}"
-}
-
-# Count successful replications of a specific VM+period.
-# Args: $1 db_path, $2 vm_name, $3 period_id
-sqlite_get_vm_period_replication_count() {
-    local db_path="$1" vm="$2" period="$3"
-    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
-    local esc_vm esc_p out
-    esc_vm=$(_sql_escape "$vm")
-    esc_p=$(_sql_escape "$period")
-    # Anchor the period as the FINAL path segment. backup_path stores the bare
-    # period leaf (…/<vm>/<period>, get_vm_backup_dir), so ends-with ('%/'||<p>)
-    # isolates the period's own rows; the old '%/${period}%' substring let a
-    # monthly id over-match same-prefix daily dirs (61→3 live). REPLACE escapes
-    # LIKE metachars _/% (period ids have none today; defensive). NOT a trailing
-    # '/%' — that matches zero bare-leaf rows → fail-open data loss (F-sql862).
-    out=$(_sqro "$db_path" \
-        "SELECT COUNT(*) FROM replication_vms rv
-         JOIN replication_runs rr ON rv.run_id = rr.id
-         WHERE rv.vm_name = '$esc_vm'
-         AND rr.status = 'success'
-         AND rr.session_id IN (
-             SELECT session_id FROM vm_backups
-             WHERE vm_name = '$esc_vm'
-             AND backup_path LIKE '%/' || REPLACE(REPLACE('$esc_p','%','\%'),'_','\_') ESCAPE '\'
-             AND status = 'success'
-         );" 2>/dev/null) || return 2
-    echo "${out:-0}"
-}
-
 # Last successful backup created_at (UTC bare) for VM+period.
 # Args: $1 db_path, $2 vm_name, $3 period_id
 sqlite_get_last_successful_backup_at() {
@@ -986,10 +1071,10 @@ sqlite_get_last_successful_backup_at() {
     local esc_vm esc_p out
     esc_vm=$(_sql_escape "$vm")
     esc_p=$(_sql_escape "$period")
-    # Ends-with anchor on the bare period leaf (see sqlite_get_vm_period_replication_count):
+    # Ends-with anchor on the bare period leaf (backup_path stores .../<vm>/<period>):
     # excludes same-prefix daily dirs so orphan-age reads THIS period's newest
-    # backup, not a foreign daily's. NOT trailing '/%' (zero rows → age 9999 →
-    # delete-everything). F-sql862.
+    # backup, not a foreign daily's. NOT trailing '/%' (zero rows → every
+    # period aged from the date in its name, not its newest backup). F-sql862.
     out=$(_sqro "$db_path" \
         "SELECT MAX(created_at) FROM vm_backups
          WHERE vm_name='$esc_vm'
@@ -1046,6 +1131,287 @@ sqlite_get_chain_created_count() {
     echo "${out:-0}"
 }
 
+# Every ARCHIVE LIFECYCLE EVENT of a VM, in catalogue order (copilot/143 R1).
+# An archive lifecycle event is a chain_events row with vm_name = <vm_name>
+# (exact match), event_type 'chain_archived', 'chain_deleted' or
+# 'chain_purged', and a non-empty chain_location. An accumulate archiving
+# (vmbackup.sh archive_existing_checkpoint_chain) records a 'chain_archived'
+# one carrying the archiving session's session_id and the exact archive path
+# when its catalogue write succeeds (the write is best-effort: an archiving
+# whose write failed leaves its chain without an event, so the accumulate
+# archive pass keeps that chain as unestablished); a removal is recorded as
+# 'chain_deleted' / 'chain_purged'. So the ORDER of a
+# VM's archived chains is read here, never from directory names (a name is a
+# label, not proof); and since an archive takes the first free
+# chain-<date>[.N] name, a later archiving can reuse a removed chain's path -
+# the removal records at that path tell the two apart. chain_id is not unique
+# across the table; the path is the key. Reads the local catalogue only -
+# never a replica or any remote.
+# Args: $1 db_path, $2 vm_name
+# Prints: one line per event, <id>|<session_id>|<event_type>|<chain_location>
+#   (the row id; its session_id, an empty field when NULL; its event_type; its
+#   chain_location verbatim), ordered by session_id ascending (NULL first),
+#   then id ascending. chain_location is the LAST field, so a '|' inside it
+#   stays in that field for a reader that splits off only the first three
+#   separators, as the accumulate archive pass does. Removal writers may
+#   record a relative chain_location ('.archives/<name>', '.'); it prints as
+#   stored.
+# Returns: 0 with the lines (nothing when the VM has none); 1 db_path empty or
+#   not an existing file; 2 the query failed (not a database, no chain_events
+#   table). Both non-zero returns print nothing, so "could not read" is never
+#   confused with "no events".
+# One sqlite3 invocation per call. Output is captured, then printed only on
+# success (a failing query cannot leak partial rows), and the output shape is
+# pinned on the command line (list mode, no header, '|' separator, empty NULL
+# text), overriding those settings in a ~/.sqliterc. Other ~/.sqliterc
+# settings - .echo, .timer, .eqp, .changes, a custom row separator - can still
+# add or reshape lines.
+sqlite_get_vm_archive_lifecycle_events() {
+    local db_path="${1:-}" vm="${2:-}"
+    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
+    local esc_vm="" out=""
+    esc_vm=$(_sql_escape "$vm")
+    out=$(_sqro -list -noheader -separator '|' -nullvalue '' "$db_path" \
+        "SELECT id, session_id, event_type, chain_location FROM chain_events
+         WHERE vm_name = '$esc_vm'
+         AND event_type IN ('chain_archived', 'chain_deleted', 'chain_purged')
+         AND chain_location IS NOT NULL AND chain_location <> ''
+         ORDER BY session_id ASC, id ASC;" 2>/dev/null) || return 2
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+    return 0
+}
+
+# The catalogue's record of the flip that stranded a VM's accumulate chain
+# (copilot/146 F1), for the stranded-accumulate pass (_stranded_accum_pass,
+# modules/retention_module.sh). In ONE query, so every field comes from one
+# snapshot, it reads:
+#  - the two records of that change that different paths write: the
+#    vm_backups row the change is dated from (K, below), and the
+#    policy_change record in config_events that K's run wrote (R);
+#  - whether any of the VM's vm_backups rows belongs to another config
+#    instance.
+# The VM is matched by its exact name (=, safely quoted: a name holding a
+# quote, spaces or glob characters matches only itself). Reads the local
+# catalogue only, and no replication table.
+#   A = the VM's vm_backups row with the highest id among those whose
+#       rotation_policy is exactly 'accumulate' (any status);
+#   C = the VM's vm_backups row with the lowest id greater than A's (any
+#       status): the row where the recorded policy changes from accumulate;
+#   B = only when C's rotation_policy is daily, weekly, monthly or never:
+#       the VM's vm_backups row with the lowest id greater than A's among
+#       those with status 'success' - its first successful backup after A;
+#   N = only when C's rotation_policy is one of those and there is no B:
+#       the VM's vm_backups row with the lowest id greater than A's among
+#       those with status 'excluded' and rotation_policy 'never' that no
+#       row of the VM with a greater id and rotation_policy daily, weekly or
+#       monthly follows - the first exclusion of its latest stretch on never;
+#   K = the row the change is dated from: B, else N, else C;
+#   R = the VM's config_events row with the lowest id among those with
+#       event_type 'policy_change', setting_name 'rotation_policy',
+#       previous_value 'accumulate', setting_value equal to K's
+#       rotation_policy and session_id equal to K's session_id: the same
+#       change, recorded by the other path in the same run. It is read only
+#       when K is N, or K is B and B is C or B's rotation_policy is daily,
+#       weekly or monthly - never when K is C for want of B and N. When K
+#       is N, it is withheld if a config_events row of the VM with
+#       event_type 'policy_change', setting_name 'rotation_policy',
+#       previous_value 'accumulate', setting_value daily, weekly or monthly,
+#       an id greater than R's and session_id equal to $4 exists: a move
+#       back from never recorded by the running session.
+# A, C, B, N, K and R are read across the whole catalogue, not scoped to one
+# instance. The query picks K and reads or withholds R as above; the caller
+# decides whether the fields establish the flip (K's policy one of daily,
+# weekly, monthly, never; R present; no later change back to accumulate; the
+# times; no row of another instance).
+# Args: $1 db_path, $2 vm_name,
+#       $3 instance: the running config instance as sessions.instance records
+#          it ("${CONFIG_INSTANCE:-default}"); an empty one reads as
+#          'default', as sqlite_session_start records it
+#       $4 the RUNNING SESSION: the id (digits) of the catalogue session the
+#          calling run writes its own rows to; empty (the default) for none
+# Prints: exactly one line of ten '|'-separated fields, NULL as an empty field:
+#   <A id>|<A created_at>|<K id>|<K session_id>|<K rotation_policy>|<R id>|<R timestamp>|<L>|<S>|<X>
+#   (K's fields are empty without A, and R's without K.)
+#   L = the number of the VM's config_events rows with event_type
+#       'policy_change', setting_name 'rotation_policy', setting_value
+#       'accumulate' and an id greater than R's (0 without R);
+#   S = the number of the VM's vm_backups rows with status 'success' and an
+#       id greater than A's (0 without A);
+#   X = the number of the VM's vm_backups rows (any id, any status) whose
+#       session is recorded in sessions under an instance other than $3. A
+#       row with no sessions row counts as $3's, as in
+#       sqlite_get_last_run_rotation_policy.
+#   A text field holding '|' or a line break prints as stored, so the caller
+#   takes anything but one line of ten fields as unreadable.
+# Returns: 0 with the line; 1 when db_path is empty or not an existing file;
+#   2 when $4 is neither empty nor digits (nothing is read), or when the
+#   query failed (not a database, a table or column missing).
+#   Neither non-zero return prints anything, so "could not read" is never
+#   taken for "no rows".
+#   One sqlite3 invocation per call, through _sqro (PRAGMA query_only). As in
+#   sqlite_get_vm_archive_lifecycle_events, the output is captured and printed
+#   only on success, and its shape is pinned on the command line (list mode,
+#   no header, '|' separator, empty NULL text).
+sqlite_get_vm_accumulate_flip() {
+    local db_path="${1:-}" vm="${2:-}" inst="${3:-default}" run_sess="${4:-}"
+    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
+    # $4: the RUNNING SESSION (copilot/152) - digits, or empty for none;
+    # anything else is refused unread
+    [[ -z "$run_sess" || "$run_sess" =~ ^[0-9]+$ ]] || return 2
+    # run_sql is $4, inlined unquoted, or NULL when there is no running
+    # session; r's "e.session_id = $run_sql" then reads "= NULL", which
+    # matches no row: keep it '=', never IS, which would match the
+    # config_events rows whose session_id is NULL.
+    local run_sql="NULL"
+    [[ -n "$run_sess" ]] && run_sql="$run_sess"
+    local esc_vm="" esc_inst="" out=""
+    esc_vm=$(_sql_escape "$vm")
+    esc_inst=$(_sql_escape "$inst")
+    out=$(_sqro -list -noheader -separator '|' -nullvalue '' "$db_path" \
+        "WITH a AS (SELECT id, created_at FROM vm_backups
+                    WHERE vm_name = '$esc_vm' AND rotation_policy = 'accumulate'
+                    ORDER BY id DESC LIMIT 1),
+              c AS (SELECT v.id, v.session_id, v.rotation_policy FROM vm_backups v, a
+                    WHERE v.vm_name = '$esc_vm' AND v.id > a.id
+                    ORDER BY v.id ASC LIMIT 1),
+              b AS (SELECT v.id, v.session_id, v.rotation_policy FROM vm_backups v, a, c
+                    WHERE c.rotation_policy IN ('daily', 'weekly', 'monthly', 'never')
+                      AND v.vm_name = '$esc_vm' AND v.id > a.id AND v.status = 'success'
+                    ORDER BY v.id ASC LIMIT 1),
+              n AS (SELECT v.id, v.session_id, v.rotation_policy FROM vm_backups v, a, c
+                    WHERE c.rotation_policy IN ('daily', 'weekly', 'monthly', 'never')
+                      AND NOT EXISTS (SELECT 1 FROM b)
+                      AND v.vm_name = '$esc_vm' AND v.id > a.id
+                      AND v.status = 'excluded' AND v.rotation_policy = 'never'
+                      AND NOT EXISTS (SELECT 1 FROM vm_backups w
+                                      WHERE w.vm_name = '$esc_vm' AND w.id > v.id
+                                        AND w.rotation_policy IN ('daily', 'weekly', 'monthly'))
+                    ORDER BY v.id ASC LIMIT 1),
+              k(id, session_id, rotation_policy, dated, never_row) AS (
+                    SELECT b.id, b.session_id, b.rotation_policy,
+                           (b.id = c.id OR b.rotation_policy IN ('daily', 'weekly', 'monthly')), 0
+                    FROM b, c
+                    UNION ALL
+                    SELECT n.id, n.session_id, n.rotation_policy, 1, 1 FROM n
+                    UNION ALL
+                    SELECT c.id, c.session_id, c.rotation_policy, 0, 0 FROM c
+                    WHERE NOT EXISTS (SELECT 1 FROM b) AND NOT EXISTS (SELECT 1 FROM n)),
+              rk AS (SELECT e.id, e.timestamp FROM config_events e, k
+                     WHERE k.dated = 1
+                       AND e.vm_name = '$esc_vm' AND e.event_type = 'policy_change'
+                       AND e.setting_name = 'rotation_policy'
+                       AND e.previous_value = 'accumulate'
+                       AND e.setting_value = k.rotation_policy
+                       AND e.session_id = k.session_id
+                     ORDER BY e.id ASC LIMIT 1),
+              r AS (SELECT rk.id, rk.timestamp FROM rk, k
+                    WHERE k.never_row = 0
+                       OR NOT EXISTS (SELECT 1 FROM config_events e
+                                      WHERE e.vm_name = '$esc_vm' AND e.event_type = 'policy_change'
+                                        AND e.setting_name = 'rotation_policy'
+                                        AND e.previous_value = 'accumulate'
+                                        AND e.setting_value IN ('daily', 'weekly', 'monthly')
+                                        AND e.id > rk.id
+                                        AND e.session_id = $run_sql))
+         SELECT (SELECT id FROM a), (SELECT created_at FROM a),
+                (SELECT id FROM k), (SELECT session_id FROM k), (SELECT rotation_policy FROM k),
+                (SELECT id FROM r), (SELECT timestamp FROM r),
+                (SELECT COUNT(*) FROM config_events e, r
+                  WHERE e.vm_name = '$esc_vm' AND e.event_type = 'policy_change'
+                    AND e.setting_name = 'rotation_policy'
+                    AND e.setting_value = 'accumulate' AND e.id > r.id),
+                (SELECT COUNT(*) FROM vm_backups v, a
+                  WHERE v.vm_name = '$esc_vm' AND v.status = 'success' AND v.id > a.id),
+                (SELECT COUNT(*) FROM vm_backups v
+                  WHERE v.vm_name = '$esc_vm'
+                    AND EXISTS (SELECT 1 FROM sessions s
+                                WHERE s.id = v.session_id
+                                  AND s.instance <> '$esc_inst'));" 2>/dev/null) || return 2
+    printf '%s\n' "$out"
+    return 0
+}
+
+# Every OPEN absence record of the stranded-directory sweep (145/T1). A record
+# is the config_events rows with setting_name 'backup_dir' and event_type
+# 'backup_dir_absent' (opens) or 'backup_dir_cleared' (closes) for one
+# setting_value - a backup directory's path; it is OPEN when its latest such
+# row (highest id) is 'backup_dir_absent'.
+# Args: $1 db_path
+# Prints: one line per open record, ordered by that row's id:
+#   <hex(setting_value)>|<hex(vm_name)>|<hex(applied_to)>|<timestamp>
+#   path, VM name and applied_to hex-encoded (sqlite hex(): the stored bytes,
+#   uppercase; empty for NULL) so no byte of any of them can split or join a
+#   line; timestamp as stored, and always the last field. applied_to is
+#   'own_entries' on a record opened by a version that also counts down what
+#   vmbackup wrote at the top level of the directory (155); the sweep takes a
+#   record with any other value, the empty one earlier versions wrote
+#   included, for an earlier version's.
+# Returns: 0 with the lines (nothing when none is open); 1 db_path empty or not
+#   an existing file; 2 the query failed. Output is printed only on success.
+sqlite_get_open_backup_dir_records() {
+    local db_path="${1:-}" out=""
+    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
+    out=$(_sqro -list -noheader -nullvalue '' "$db_path" \
+        "SELECT hex(COALESCE(c.setting_value, '')) || '|' || hex(COALESCE(c.vm_name, ''))
+                || '|' || hex(COALESCE(c.applied_to, '')) || '|' || COALESCE(c.timestamp, '')
+         FROM config_events c
+         WHERE c.id IN (SELECT MAX(l.id) FROM config_events l
+                        WHERE l.setting_name = 'backup_dir'
+                          AND l.event_type IN ('backup_dir_absent', 'backup_dir_cleared')
+                        GROUP BY l.setting_value)
+           AND c.event_type = 'backup_dir_absent'
+         ORDER BY c.id;" 2>/dev/null) || return 2
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+    return 0
+}
+
+# The VM names the catalogue's backup records give for one directory (145/T1):
+# the distinct vm_name of every vm_backups row whose backup_path lies inside
+# <dir_path> - begins with <dir_path> followed by '/'.
+# Args: $1 db_path, $2 dir_path (the directory's path, no trailing slash)
+# Prints: one line per distinct name, 'x' followed by hex(vm_name) (sqlite
+#   hex(), uppercase; 'x' alone for an empty or NULL name), so any byte of a
+#   name is carried intact; sorted.
+# Returns: 0 with the lines (nothing when no row lies inside); 1 db_path empty
+#   or not an existing file, or dir_path empty; 2 the query failed. Output is
+#   printed only on success.
+sqlite_get_backup_vm_names_in_dir() {
+    local db_path="${1:-}" dir_path="${2:-}" esc_prefix="" out=""
+    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
+    [[ -n "$dir_path" ]] || return 1
+    esc_prefix=$(_sql_escape "${dir_path}/")
+    out=$(_sqro -list -noheader -nullvalue '' "$db_path" \
+        "SELECT DISTINCT 'x' || hex(COALESCE(vm_name, '')) FROM vm_backups
+         WHERE substr(backup_path, 1, length('$esc_prefix')) = '$esc_prefix'
+         ORDER BY 1;" 2>/dev/null) || return 2
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+    return 0
+}
+
+# Every VM name of the catalogue's backup records (145/T1): the distinct
+# vm_name of the whole vm_backups table, whatever its rows' paths. The sweep
+# maps each through vm_fs_name / vm_fs_name_legacy - never by comparing names
+# with directory names as strings - to decide whether a directory whose name
+# begins with '_' or '.' is a VM's backup directory, and to find the VM of a
+# directory no row lies inside (a moved tree, a folder renamed without its
+# rows).
+# Args: $1 db_path
+# Prints: one line per distinct name, 'x' followed by hex(vm_name) (sqlite
+#   hex(), uppercase; 'x' alone for an empty or NULL name), so any byte of a
+#   name is carried intact; sorted.
+# Returns: 0 with the lines (nothing when the table has no row); 1 db_path
+#   empty or not an existing file; 2 the query failed. Output is printed only
+#   on success.
+sqlite_get_all_backup_vm_names() {
+    local db_path="${1:-}" out=""
+    [[ -z "$db_path" || ! -f "$db_path" ]] && return 1
+    out=$(_sqro -list -noheader -nullvalue '' "$db_path" \
+        "SELECT DISTINCT 'x' || hex(COALESCE(vm_name, '')) FROM vm_backups
+         ORDER BY 1;" 2>/dev/null) || return 2
+    [[ -z "$out" ]] || printf '%s\n' "$out"
+    return 0
+}
+
 # Per-VM chain summary for email report. Pipe-separated rows:
 #   vm_name|total_chains|active|archived|broken|restore_points
 # Excludes deleted+purged (vs sqlite_query_chain_health which excludes
@@ -1085,8 +1451,10 @@ export -f sqlite_query_policy_summary
 export -f sqlite_query_session_vm_backups
 export -f sqlite_query_session_replication
 export -f sqlite_query_session_summary
+export -f sqlite_query_session_vm_counts
 export -f sqlite_is_available
 export -f sqlite_get_last_rotation_policy
+export -f sqlite_get_last_run_rotation_policy
 export -f sqlite_get_db_path
 export -f sqlite_get_schema_version
 export -f sqlite_get_marked_chains
@@ -1096,10 +1464,13 @@ export -f sqlite_chain_health_summary
 export -f sqlite_query_previous_config_value
 export -f sqlite_query_previous_config_settings
 export -f sqlite_get_protected_chain_count
-export -f sqlite_get_successful_replication_count
-export -f sqlite_get_vm_period_replication_count
 export -f sqlite_get_last_successful_backup_at
 export -f sqlite_get_tracked_periods
 export -f sqlite_chain_period_exists_count
 export -f sqlite_get_chain_created_count
+export -f sqlite_get_vm_archive_lifecycle_events
+export -f sqlite_get_vm_accumulate_flip
 export -f sqlite_query_chain_health_email
+export -f sqlite_get_open_backup_dir_records
+export -f sqlite_get_backup_vm_names_in_dir
+export -f sqlite_get_all_backup_vm_names

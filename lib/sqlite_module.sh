@@ -12,7 +12,9 @@
 #   sessions          - One row per vmbackup.sh invocation
 #   vm_backups        - One row per VM backup attempt
 #   replication_runs  - One row per replication endpoint sync
-#   replication_vms   - Junction table: VMs included in each replication run
+#   replication_vms   - Per-VM rows of replication runs, written by older
+#                       releases only: nothing writes or reads it now (kept,
+#                       with its coverage column, for older releases)
 #   chain_health      - Chain health tracking per VM period (state table)
 #   chain_events      - Chain lifecycle event log (append-only audit)
 #   config_events     - Configuration change event log
@@ -44,8 +46,8 @@
 #   sqlite_session_end                # Update session with final stats
 #   sqlite_log_vm_backup              # Log VM backup result
 #   sqlite_log_replication_run        # Log replication run
-#   sqlite_log_replication_vm         # Associate VM with replication run
 #   sqlite_log_chain_event            # Log chain lifecycle event
+#   sqlite_log_chain_archived         # Log an in-backup archive (with the chain's own health)
 #   sqlite_log_config_event           # Log configuration change
 #   sqlite_log_file_operation         # Log file operation
 #   sqlite_log_period_event           # Log period lifecycle event
@@ -82,6 +84,12 @@ source "$(dirname "${BASH_SOURCE[0]}")/sqlite_ro.sh"
 declare -g SQLITE_DB_PATH=""
 declare -g SQLITE_CURRENT_SESSION_ID=""
 declare -g SQLITE_MODULE_AVAILABLE=0
+# 147/C1: 1 when the catalogue has the six machine-identity /
+# archived-chain-health columns, 0 when it does not, "" until one of its two
+# setters runs: _sqlite_ensure_chain_identity_columns (on every open through
+# sqlite_init_database) or _sqlite_chain_identity_columns_present (its
+# one-time probe when the variable is still "").
+declare -g SQLITE_CHAIN_IDENTITY_COLUMNS=""
 
 #=============================================================================
 # UTILITY HELPERS
@@ -145,7 +153,7 @@ sqlite_init_database() {
     #   */.archives_state*  — superset of */.archives_state/* (covers both the
     #                         no-slash sibling composition and any subdir);
     #                         we don't list */.archives_state/* separately because
-    #                         shellcheck SC2221/SC2222 (rightly) flagged it as
+    #                         the shell checker rightly flagged it (SC2221/SC2222) as
     #                         redundant.
     #   *.archives_state    — catches a relative ending in .archives_state
     case "$state_dir" in
@@ -208,9 +216,13 @@ sqlite_init_database() {
     # write against a partially-migrated DB instead of falling back to the
     # DB-absent walker/period path. Mirrors the _sqlite_create_schema guard
     # above (F-sql192). (_sqlite_migrate_schema returns 0 on a fully-applied /
-    # already-at-current DB, 1 on any failed step — see its explicit `return 0`.)
-    if ! _sqlite_migrate_schema; then
-        log_error "$SQLITE_MODULE_NAME" "sqlite_init_database" \
+    # already-at-current DB, 1 on any failed step — see its explicit `return 0` —
+    # and 2 when the catalogue could not be read, which it has already logged:
+    # no migration was tried, so none is reported as failed. OBS-26.)
+    local _mig_rc=0
+    _sqlite_migrate_schema || _mig_rc=$?
+    if [[ $_mig_rc -ne 0 ]]; then
+        [[ $_mig_rc -eq 2 ]] || log_error "$SQLITE_MODULE_NAME" "sqlite_init_database" \
             "Schema migration failed; refusing to declare catalogue available"
         SQLITE_MODULE_AVAILABLE=0
         return 1
@@ -259,9 +271,24 @@ _sqlite_version_lt() {
 # Migrate schema for existing databases
 # Adds missing tables/columns from newer schema versions
 _sqlite_migrate_schema() {
-    local current_version
+    local current_version _ver_rc _ver_err
     current_version=$(_sq3 "$SQLITE_DB_PATH" "SELECT value FROM schema_info WHERE key='version';" 2>/dev/null)
-    
+    _ver_rc=$?
+    # OBS-26: a version read that FAILS is a catalogue SQLite cannot read (a
+    # copy at rest on a read-only mount, without its -wal/-shm side files,
+    # cannot be opened at all), not a version-1.0 catalogue: say so once, with
+    # SQLite's own message (read again for it, so a readable catalogue's path
+    # stays as it was), and try nothing (status 2). A catalogue that reads but
+    # has no version row is 1.0, below.
+    if [[ $_ver_rc -ne 0 ]]; then
+        _ver_err=$(_sq3 "$SQLITE_DB_PATH" "SELECT value FROM schema_info WHERE key='version';" 2>&1 >/dev/null)
+        _ver_err="${_ver_err#Error: }"
+        _ver_err="${_ver_err//$'\n'/; }"
+        log_error "$SQLITE_MODULE_NAME" "_sqlite_migrate_schema" \
+            "Catalogue cannot be read: $SQLITE_DB_PATH (sqlite3: ${_ver_err:-exit status $_ver_rc}); no upgrade was tried"
+        return 2
+    fi
+
     if [[ -z "$current_version" ]]; then
         current_version="1.0"
     fi
@@ -694,11 +721,139 @@ MIGRATE_2_2_EOF
             "Schema migrated to v2.2 (added restore_sessions table for vmrestore logging)"
     fi
 
+    # 142 / C1: replication_vms.coverage, unused since 149 but still added so
+    # every version opens the same catalogue. Additive and probed on every
+    # open, not version-gated; it never fails the migration (see
+    # _sqlite_ensure_replication_coverage_column).
+    _sqlite_ensure_replication_coverage_column
+
+    # 147 / C1: the machine-identity and archived-chain-health columns, the
+    # same way: additive, probed on every open, never failing it (see
+    # _sqlite_ensure_chain_identity_columns).
+    _sqlite_ensure_chain_identity_columns
+
     # Pin success rc explicitly (every failure path above already returns 1, and a
     # DB already at the current schema falls through here): a future appended
     # migration block ending in a nonzero command must not silently fail-close a
     # healthy DB via the sqlite_init_database checked-return guard. Do not remove.
     return 0
+}
+
+# _sqlite_ensure_replication_coverage_column  (142 / C1)
+# Adds the nullable replication_vms.coverage column. Nothing writes or reads it
+# since 149 (142's replication recorders marked rows 'folder' in it; 149
+# removed them with retention's replication proof), but it is still added so a
+# 0.6.3 release candidate, or a vmrestore of another version, opens the same
+# catalogue. The column is additive and nullable, so the schema version is
+# unchanged and an older release keeps working against a migrated catalogue.
+# This runs on EVERY open instead of being version-gated. A column that is
+# already present is a no-op, and a catalogue whose ALTER failed is retried at
+# the next open. It always returns 0, so it never fails the open, and every
+# other catalogue write goes ahead. -u clean, because vmrestore opens the
+# catalogue under set -u.
+_sqlite_ensure_replication_coverage_column() {
+    local _db="${SQLITE_DB_PATH:-}" _cols
+    [[ -n "$_db" && -f "$_db" ]] || return 0
+    _cols=$(_sq3 "$_db" "SELECT name FROM pragma_table_info('replication_vms');" 2>/dev/null) || _cols=""
+    # No replication_vms table (not a full catalogue): nothing to extend.
+    [[ -n "$_cols" ]] || return 0
+    [[ $'\n'"$_cols"$'\n' == *$'\n'coverage$'\n'* ]] && return 0
+    if [[ ! -w "$_db" ]]; then
+        log_debug "$SQLITE_MODULE_NAME" "_sqlite_ensure_replication_coverage_column" \
+            "Catalogue not writable by this process - replication_vms.coverage not added here"
+        return 0
+    fi
+    if _sq3 "$_db" "ALTER TABLE replication_vms ADD COLUMN coverage TEXT;" 2>/dev/null; then
+        log_info "$SQLITE_MODULE_NAME" "_sqlite_ensure_replication_coverage_column" \
+            "Added replication_vms.coverage (replication coverage marker; existing rows stay NULL)"
+        return 0
+    fi
+    # A concurrent opener may have added it first; only a still-missing column is a failure.
+    _cols=$(_sq3 "$_db" "SELECT name FROM pragma_table_info('replication_vms');" 2>/dev/null) || _cols=""
+    [[ $'\n'"$_cols"$'\n' == *$'\n'coverage$'\n'* ]] && return 0
+    log_error "$SQLITE_MODULE_NAME" "_sqlite_ensure_replication_coverage_column" \
+        "Could not add replication_vms.coverage (unused by this release; kept for older releases) - retried on the next open"
+    return 0
+}
+
+# _sqlite_ensure_chain_identity_columns  (147 / C1)
+# Adds the six nullable columns that record which machine a backup or chain
+# came from, and the health an in-backup archive keeps for the chain it moved:
+# vm_backups.vm_uuid, chain_health.vm_uuid, chain_events.vm_uuid,
+# chain_events.restorable_count, chain_events.broken_at and
+# chain_events.break_reason. NULL means unknown or not recorded, so every row
+# written before this change, or by an older release, reads NULL in them.
+# Additive only, like _sqlite_ensure_replication_coverage_column: it is probed
+# on EVERY open and is not version-gated. The schema version stays 2.2, so an
+# older release still opens the catalogue, and its INSERTs, which name their
+# columns, leave these NULL. A column that is already present is a no-op, and an
+# ALTER that fails is retried at the next open. It always returns 0, so it never
+# fails the open. It sets SQLITE_CHAIN_IDENTITY_COLUMNS to 1 when all six are
+# present afterwards, else 0. The writers name the new columns only when it is 1,
+# so a catalogue that could not gain them is written without them. -u clean,
+# because vmrestore opens the catalogue under set -u.
+_sqlite_ensure_chain_identity_columns() {
+    SQLITE_CHAIN_IDENTITY_COLUMNS=0
+    local _db="${SQLITE_DB_PATH:-}" _spec="" _t="" _rest="" _c="" _ty="" _cols="" _missing=0
+    [[ -n "$_db" && -f "$_db" ]] || return 0
+    for _spec in vm_backups:vm_uuid:TEXT chain_health:vm_uuid:TEXT \
+                 chain_events:vm_uuid:TEXT chain_events:restorable_count:INTEGER \
+                 chain_events:broken_at:INTEGER chain_events:break_reason:TEXT; do
+        _t="${_spec%%:*}"; _rest="${_spec#*:}"; _c="${_rest%%:*}"; _ty="${_rest#*:}"
+        _cols=$(_sq3 "$_db" "SELECT name FROM pragma_table_info('$_t');" 2>/dev/null) || _cols=""
+        # No such table (not a full catalogue): nothing to extend.
+        if [[ -z "$_cols" ]]; then _missing=1; continue; fi
+        [[ $'\n'"$_cols"$'\n' == *$'\n'"$_c"$'\n'* ]] && continue
+        if [[ ! -w "$_db" ]]; then
+            log_debug "$SQLITE_MODULE_NAME" "_sqlite_ensure_chain_identity_columns" \
+                "Catalogue not writable by this process - $_t.$_c not added here"
+            _missing=1
+            continue
+        fi
+        if _sq3 "$_db" "ALTER TABLE $_t ADD COLUMN $_c $_ty;" 2>/dev/null; then
+            log_info "$SQLITE_MODULE_NAME" "_sqlite_ensure_chain_identity_columns" \
+                "Added $_t.$_c (machine identity / archived chain health; existing rows stay NULL)"
+            continue
+        fi
+        # A concurrent opener may have added it first; only a still-missing column is a failure.
+        _cols=$(_sq3 "$_db" "SELECT name FROM pragma_table_info('$_t');" 2>/dev/null) || _cols=""
+        [[ $'\n'"$_cols"$'\n' == *$'\n'"$_c"$'\n'* ]] && continue
+        _missing=1
+        log_error "$SQLITE_MODULE_NAME" "_sqlite_ensure_chain_identity_columns" \
+            "Could not add $_t.$_c - rows are recorded without it; retried on the next open"
+    done
+    (( _missing == 0 )) && SQLITE_CHAIN_IDENTITY_COLUMNS=1
+    return 0
+}
+
+# 147/C1: returns 0 when the catalogue has the six columns that
+# _sqlite_ensure_chain_identity_columns adds, else 1. It uses that helper's
+# result from the open, and probes once here when the catalogue was not opened
+# through sqlite_init_database. The writers name those columns only then.
+_sqlite_chain_identity_columns_present() {
+    if [[ -z "${SQLITE_CHAIN_IDENTITY_COLUMNS:-}" ]]; then
+        local _db="${SQLITE_DB_PATH:-}" _n=""
+        [[ -n "$_db" && -f "$_db" ]] || return 1
+        _n=$(_sq3 "$_db" "SELECT (SELECT count(*) FROM pragma_table_info('vm_backups') WHERE name = 'vm_uuid')
+            + (SELECT count(*) FROM pragma_table_info('chain_health') WHERE name = 'vm_uuid')
+            + (SELECT count(*) FROM pragma_table_info('chain_events') WHERE name IN ('vm_uuid', 'restorable_count', 'broken_at', 'break_reason'));" 2>/dev/null) || _n=""
+        if [[ "$_n" == 6 ]]; then SQLITE_CHAIN_IDENTITY_COLUMNS=1; else SQLITE_CHAIN_IDENTITY_COLUMNS=0; fi
+    fi
+    [[ "$SQLITE_CHAIN_IDENTITY_COLUMNS" == 1 ]]
+}
+
+# 147/C1: a domain UUID as the SQL value of a vm_uuid column. Its canonical form
+# (white space removed, lower case, 8-4-4-4-12 hex digits) is returned quoted.
+# NULL (unknown) is returned when the value is empty or is not a UUID. -u clean.
+_sqlite_uuid_sql() {
+    local _u="${1:-}"
+    _u="${_u//[[:space:]]/}"
+    _u="${_u,,}"
+    if [[ "$_u" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        printf "'%s'" "$_u"
+    else
+        printf 'NULL'
+    fi
 }
 
 # Create database schema (tables and indexes)
@@ -763,7 +918,8 @@ CREATE TABLE IF NOT EXISTS vm_backups (
     qemu_agent       INTEGER DEFAULT 0,
     vm_paused        INTEGER DEFAULT 0,
     chain_archived   INTEGER DEFAULT 0,
-    created_at       TEXT DEFAULT CURRENT_TIMESTAMP
+    created_at       TEXT DEFAULT CURRENT_TIMESTAMP,
+    vm_uuid          TEXT
 );
 
 /* A replication run (one endpoint sync) */
@@ -793,12 +949,13 @@ CREATE TABLE IF NOT EXISTS replication_runs (
     destination_path  TEXT
 );
 
-/* Which VMs were included in a replication run */
+/* Per-VM rows of a replication run. Written by older releases only; nothing writes or reads them (or coverage) now. Kept for older releases */
 CREATE TABLE IF NOT EXISTS replication_vms (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id   INTEGER NOT NULL REFERENCES replication_runs(id),
     vm_name  TEXT NOT NULL,
     status   TEXT,
+    coverage TEXT,
     UNIQUE(run_id, vm_name)
 );
 
@@ -825,6 +982,7 @@ CREATE TABLE IF NOT EXISTS chain_health (
     purged_at           TEXT,                             -- UTC timestamp when files actually removed
     created_at          TEXT DEFAULT CURRENT_TIMESTAMP,
     updated_at          TEXT DEFAULT CURRENT_TIMESTAMP,
+    vm_uuid             TEXT,
     UNIQUE(vm_name, period_id)
 );
 
@@ -865,7 +1023,11 @@ CREATE TABLE IF NOT EXISTS chain_events (
     source_backup_type  TEXT,
     covers_from         TEXT,
     covers_to           TEXT,
-    restore_point_ids   TEXT
+    restore_point_ids   TEXT,
+    vm_uuid             TEXT,
+    restorable_count    INTEGER,
+    broken_at           INTEGER,
+    break_reason        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_chain_events_vm ON chain_events(vm_name);
 CREATE INDEX IF NOT EXISTS idx_chain_events_type ON chain_events(event_type);
@@ -1304,6 +1466,8 @@ sqlite_restore_session_end() {
 #   $22 - archived_restore_points (optional, default 0)
 #   $23 - event_type (optional)
 #   $24 - event_detail (optional)
+#   $25 - vm_uuid (optional: the domain UUID as libvirt reports it; recorded
+#         in canonical lowercase form, NULL when empty or not a UUID)
 # Returns: 0 on success, 1 on failure
 sqlite_log_vm_backup() {
     local vm_name="$1"
@@ -1330,18 +1494,27 @@ sqlite_log_vm_backup() {
     local archived_restore_points="${22:-0}"
     local event_type="${23:-}"
     local event_detail="${24:-}"
+    local vm_uuid="${25:-}"
     
     if [[ "$SQLITE_MODULE_AVAILABLE" -ne 1 ]] || [[ -z "$SQLITE_CURRENT_SESSION_ID" ]]; then
         return 1
     fi
     
+    # 147/C1: the domain's UUID ($25) in vm_uuid, canonical or NULL (unknown),
+    # when the catalogue has the column; without it the row is written as before.
+    local uuid_col="" uuid_val=""
+    if _sqlite_chain_identity_columns_present; then
+        uuid_col=", vm_uuid"
+        uuid_val=", $(_sqlite_uuid_sql "$vm_uuid")"
+    fi
+
     # Build SQL with escaped values
     local sql="INSERT INTO vm_backups (
         session_id, vm_name, vm_status, os_type, backup_type, backup_method,
         rotation_policy, status, bytes_written, chain_size_bytes, total_dir_bytes,
         restore_points, restore_points_before, duration_sec, backup_path, log_file,
         error_code, error_message, event_type, event_detail, retry_attempt,
-        archived_restore_points, qemu_agent, vm_paused, chain_archived
+        archived_restore_points, qemu_agent, vm_paused, chain_archived${uuid_col}
     ) VALUES (
         $SQLITE_CURRENT_SESSION_ID, 
         '$(_sql_escape "$vm_name")', 
@@ -1362,7 +1535,7 @@ sqlite_log_vm_backup() {
         '$(_sql_escape "$event_detail")',
         $retry_attempt,
         $archived_restore_points,
-        $qemu_agent, $vm_paused, $chain_archived
+        $qemu_agent, $vm_paused, $chain_archived${uuid_val}
     );"
     
     if ! _sql_exec "$sql"; then
@@ -1469,66 +1642,6 @@ REPL_SQL
     return 0
 }
 
-# Associate a VM with a replication run
-# Arguments:
-#   $1 - run_id (from sqlite_log_replication_run)
-#   $2 - vm_name
-# Returns: 0 on success, 1 on failure
-sqlite_log_replication_vm() {
-    local run_id="$1"
-    local vm_name="$2"
-    
-    if [[ "$SQLITE_MODULE_AVAILABLE" -ne 1 ]] || [[ -z "$run_id" ]]; then
-        return 1
-    fi
-    
-    local sql="INSERT OR IGNORE INTO replication_vms (run_id, vm_name) 
-               VALUES ($run_id, '$(_sql_escape "$vm_name")');"
-    
-    if ! _sql_exec "$sql"; then
-        log_error "$SQLITE_MODULE_NAME" "sqlite_log_replication_vm" \
-            "Failed to associate VM $vm_name with run $run_id"
-        return 1
-    fi
-    
-    return 0
-}
-
-# Log multiple VMs for a replication run (batch operation)
-# Arguments:
-#   $1 - run_id
-#   $2 - run_status (e.g. success, skipped, failed)
-#   $@ - vm names (remaining arguments)
-# Returns: 0 on success, 1 on failure
-sqlite_log_replication_vms() {
-    is_dry_run && return 0
-    local run_id="$1"
-    shift
-    local run_status="$1"
-    shift
-    local vm_names=("$@")
-    
-    if [[ "$SQLITE_MODULE_AVAILABLE" -ne 1 ]] || [[ -z "$run_id" ]]; then
-        return 1
-    fi
-    
-    local sql="BEGIN TRANSACTION;"
-    for vm_name in "${vm_names[@]}"; do
-        sql+="INSERT OR IGNORE INTO replication_vms (run_id, vm_name, status) VALUES ($run_id, '$(_sql_escape "$vm_name")', '$(_sql_escape "$run_status")');"
-    done
-    sql+="COMMIT;"
-    
-    if ! _sql_exec "$sql"; then
-        log_error "$SQLITE_MODULE_NAME" "sqlite_log_replication_vms" \
-            "Failed to batch insert VMs for run $run_id"
-        return 1
-    fi
-    
-    log_debug "$SQLITE_MODULE_NAME" "sqlite_log_replication_vms" \
-        "Logged ${#vm_names[@]} VMs for replication run $run_id"
-    return 0
-}
-
 #=============================================================================
 # QUERY FUNCTIONS
 #=============================================================================
@@ -1573,7 +1686,12 @@ sqlite_log_replication_vms() {
 #   $6 - error_type (optional: backup_failed|interrupted|chain_broken)
 #   $7 - error_message (optional)
 #   $8 - rotation_policy (optional: daily|weekly|monthly)
+#   $9 - vm_uuid (optional, 147/C1: the domain UUID of a backup that reached
+#        the engine; when given, vm_uuid is set to it, NULL when empty or not
+#        a UUID; when absent, vm_uuid is kept on a row that was 'active' or
+#        'broken' before this write, else set NULL, and a new row gets NULL)
 # Returns: 0 on success, 1 on failure
+# A row written 'active' or 'broken' gets archived_at NULL (147/C1).
 sqlite_update_chain_health() {
     is_dry_run && return 0
     local vm_name="$1"
@@ -1618,15 +1736,31 @@ sqlite_update_chain_health() {
         esc_policy="'monthly'"
     fi
     
+    # 147/C1: vm_uuid follows the $9 rule in the header. archived_at is
+    # cleared on an 'active' or 'broken' write, so no row is live and archived
+    # at once. The SET expressions read the row's values from before the
+    # update, so the vm_uuid CASE sees the row's old chain_status.
+    local uuid_ins_col="" uuid_ins_val="" uuid_upd=""
+    if _sqlite_chain_identity_columns_present; then
+        if (( $# >= 9 )); then
+            local uuid_lit
+            uuid_lit=$(_sqlite_uuid_sql "${9:-}")
+            uuid_ins_col=", vm_uuid"
+            uuid_ins_val=", $uuid_lit"
+            uuid_upd="vm_uuid = $uuid_lit,"
+        else
+            uuid_upd="vm_uuid = CASE WHEN chain_status IN ('active','broken') THEN vm_uuid ELSE NULL END,"
+        fi
+    fi
     _sq3 "$SQLITE_DB_PATH" << SQL_EOF
 INSERT INTO chain_health (
     vm_name, period_id, chain_location, chain_status, rotation_policy,
     total_checkpoints, restorable_count, broken_at, 
-    break_reason, first_backup, last_backup, updated_at
+    break_reason, first_backup, last_backup, updated_at${uuid_ins_col}
 ) VALUES (
     '$esc_vm', '$esc_period', '$esc_location', '$chain_status', $esc_policy,
     $checkpoint_count, $restorable_count, $broken_at,
-    $break_reason, '$now', '$now', '$now'
+    $break_reason, '$now', '$now', '$now'${uuid_ins_val}
 )
 ON CONFLICT(vm_name, period_id) DO UPDATE SET
     chain_location = '$esc_location',
@@ -1638,6 +1772,8 @@ ON CONFLICT(vm_name, period_id) DO UPDATE SET
     break_reason = $break_reason,
     last_backup = '$now',
     updated_at = '$now',
+    ${uuid_upd}
+    archived_at = CASE WHEN '$chain_status' IN ('active','broken') THEN NULL ELSE archived_at END,
     purged_at = CASE WHEN '$chain_status' IN ('active','broken') THEN NULL ELSE purged_at END;
 SQL_EOF
     local rc=$?
@@ -1709,7 +1845,11 @@ SQL_EOF
 #   $3 - chain_location (backup directory path)
 #   $4 - broken_at_checkpoint
 #   $5 - error_message
+#   $6 - vm_uuid (optional, 147/C1: the domain UUID of the backup whose engine
+#        run was interrupted; when given, vm_uuid is set to it, NULL when empty
+#        or not a UUID; when absent, vm_uuid is left as it was)
 # Returns: 0 on success, 1 on failure
+# The row written is never also archived: archived_at is cleared (147/C1).
 sqlite_mark_chain_broken() {
     is_dry_run && return 0
     local vm_name="$1" period_id="$2" chain_location="$3"
@@ -1724,15 +1864,27 @@ sqlite_mark_chain_broken() {
     local now=$(date -u '+%Y-%m-%d %H:%M:%S')
     local restorable=$((broken_at > 0 ? broken_at : 0))
     
+    # 147/C1: a broken row is never also archived, so archived_at is cleared.
+    # When $6 is given (the interrupt path always gives it), vm_uuid is set to
+    # it: the domain UUID of the backup whose engine run was interrupted, NULL
+    # when empty or not a UUID. Without $6, vm_uuid is left as it was.
+    local uuid_ins_col="" uuid_ins_val="" uuid_upd=""
+    if (( $# >= 6 )) && _sqlite_chain_identity_columns_present; then
+        local uuid_lit
+        uuid_lit=$(_sqlite_uuid_sql "${6:-}")
+        uuid_ins_col=", vm_uuid"
+        uuid_ins_val=", $uuid_lit"
+        uuid_upd="vm_uuid = $uuid_lit,"
+    fi
     _sq3 "$SQLITE_DB_PATH" << SQL_EOF
 INSERT INTO chain_health (
     vm_name, period_id, chain_location, chain_status,
     total_checkpoints, restorable_count, broken_at, break_reason,
-    first_backup, updated_at
+    first_backup, updated_at${uuid_ins_col}
 ) VALUES (
     '$esc_vm', '$esc_period', '$esc_location', 'broken',
     $broken_at, $restorable, $broken_at, '$esc_error',
-    '$now', '$now'
+    '$now', '$now'${uuid_ins_val}
 )
 ON CONFLICT(vm_name, period_id) DO UPDATE SET
     chain_location = '$esc_location',
@@ -1740,6 +1892,8 @@ ON CONFLICT(vm_name, period_id) DO UPDATE SET
     broken_at = $broken_at,
     restorable_count = $restorable,
     break_reason = '$esc_error',
+    archived_at = NULL,
+    ${uuid_upd}
     updated_at = '$now';
 SQL_EOF
     local rc=$?
@@ -1810,13 +1964,18 @@ SQL_EOF
 # Mark chain as deleted ONLY IF a row already exists (UPDATE-only variant)
 # Used for stub-period removal where we must NOT inject a phantom
 # 'active'-then-'deleted' row for VMs that never had a real chain.
+# Also used by the clean-up of a backup directory whose VM is no longer in
+# libvirt (_sd_top_chain_gone, modules/retention_module.sh), for the VM's
+# 'accumulate' row once the last of what vmbackup wrote at the top level of
+# the directory is removed: there too no row is ever created.
 # Signature parity with sqlite_mark_chain_deleted; chain_location ($3)
 # is unused but kept for caller convenience.
 # Arguments:
 #   $1 - vm_name
 #   $2 - period_id
 #   $3 - chain_location (unused, kept for signature parity)
-#   $4 - reason (retention|prune|space_cleanup|skipped|excluded)
+#   $4 - reason (retention|prune|space_cleanup|skipped|excluded|
+#        retention_orphan)
 #   $5 - target_status (deleted|purged, default: deleted)
 # Returns: 0 on success (including no-row no-op), 1 on failure
 sqlite_mark_chain_deleted_if_exists() {
@@ -2185,12 +2344,128 @@ sqlite_log_chain_event() {
     return 0
 }
 
+# Log the in-backup archiver's chain_archived event (147 / C1).
+# It writes the row sqlite_log_chain_event writes for the archiver's call, with
+# the same values: chain_start_time, chain_end_time, full_backup_file,
+# source_backup_type, covers_from, covers_to and restore_point_ids are '' (the
+# archiver passes them empty). When the catalogue has the columns, it also
+# records the archived chain's own machine and health:
+#   - vm_uuid is the chain's recorded UUID ($10), which the archiver reads from
+#     the files in the archive directory with lv_chain_recorded_uuid
+#     (lib/libvirt.sh), never from the catalogue or virsh: canonical, or NULL
+#     when it is unknown (empty) or is not a UUID;
+#   - restorable_count, broken_at and break_reason are copied, in the same
+#     statement, from this VM-and-period chain_health row, only when that row
+#     describes the chain moved: it is 'active' or 'broken', and it does not
+#     name another machine (its vm_uuid is NULL, or the recorded UUID is
+#     unknown, or the two are equal). Each is NULL otherwise: no row; a row in
+#     any other state ('archived', 'deleted', 'purged': it describes an
+#     earlier chain); or a row naming a machine other than the one the
+#     chain's own files name.
+# So call it BEFORE sqlite_archive_chain marks the row 'archived', and before
+# anything rewrites the row for the incoming chain. Append-only: no code
+# updates the row afterwards.
+# Arguments:
+#   $1  - vm_name
+#   $2  - chain_id
+#   $3  - period_id
+#   $4  - backup_dir
+#   $5  - chain_location (the archive directory)
+#   $6  - checkpoint_count (the archived chain's restore points)
+#   $7  - total_chain_bytes
+#   $8  - archive_reason (optional)
+#   $9  - archive_trigger (optional)
+#   $10 - recorded_uuid (optional: the archived chain's recorded UUID; empty = unknown)
+# Returns: 0 on success, 1 on failure
+sqlite_log_chain_archived() {
+    is_dry_run && return 0
+    local vm_name="${1:-}"
+    local chain_id="${2:-}"
+    local period_id="${3:-}"
+    local backup_dir="${4:-}"
+    local chain_location="${5:-}"
+    local checkpoint_count="${6:-0}"
+    local total_chain_bytes="${7:-0}"
+    local archive_reason="${8:-}"
+    local archive_trigger="${9:-}"
+    local recorded_uuid="${10:-}"
+
+    [[ "$SQLITE_MODULE_AVAILABLE" -ne 1 ]] && return 1
+    [[ "$checkpoint_count" =~ ^[0-9]+$ ]] || checkpoint_count=0
+    [[ "$total_chain_bytes" =~ ^[0-9]+$ ]] || total_chain_bytes=0
+
+    local timestamp esc_vm esc_period
+    timestamp=$(date -u '+%Y-%m-%d %H:%M:%S')
+    esc_vm=$(_sql_escape "$vm_name")
+    esc_period=$(_sql_escape "$period_id")
+    local session_val="NULL"
+    [[ -n "${SQLITE_CURRENT_SESSION_ID:-}" ]] && session_val="$SQLITE_CURRENT_SESSION_ID"
+
+    # The archived chain's own machine and health (147/C1), when the catalogue
+    # has the columns: see the header. The LEFT JOIN is on UNIQUE(vm_name,
+    # period_id), so exactly one row is inserted, with or without a match.
+    local id_cols="" id_vals="" id_join=""
+    if _sqlite_chain_identity_columns_present; then
+        local uuid_lit rec_known=0
+        uuid_lit=$(_sqlite_uuid_sql "$recorded_uuid")
+        [[ -n "$recorded_uuid" ]] && rec_known=1
+        id_cols=", vm_uuid, restorable_count, broken_at, break_reason"
+        id_vals=", $uuid_lit, ch.restorable_count, ch.broken_at, ch.break_reason"
+        id_join="LEFT JOIN chain_health AS ch
+           ON ch.vm_name = '$esc_vm' AND ch.period_id = '$esc_period'
+          AND ch.chain_status IN ('active', 'broken')
+          AND (ch.vm_uuid IS NULL OR $rec_known = 0 OR lower(trim(ch.vm_uuid)) IS $uuid_lit)"
+    fi
+
+    # Declared, then assigned: the value runs command substitutions (SC2155).
+    local sql
+    sql="INSERT INTO chain_events (
+        session_id, timestamp, vm_name, event_type, chain_id, period_id,
+        backup_dir, chain_location, chain_start_time, chain_end_time,
+        checkpoint_count, full_backup_file, total_chain_bytes,
+        archive_reason, archive_trigger, source_backup_type,
+        covers_from, covers_to, restore_point_ids${id_cols}
+    ) SELECT
+        $session_val,
+        '$timestamp',
+        '$esc_vm',
+        'chain_archived',
+        '$(_sql_escape "$chain_id")',
+        '$esc_period',
+        '$(_sql_escape "$backup_dir")',
+        '$(_sql_escape "$chain_location")',
+        '',
+        '',
+        $checkpoint_count,
+        '',
+        $total_chain_bytes,
+        '$(_sql_escape "$archive_reason")',
+        '$(_sql_escape "$archive_trigger")',
+        '',
+        '',
+        '',
+        ''${id_vals}
+    FROM (SELECT 1) AS one
+    ${id_join};"
+
+    if ! _sql_exec "$sql"; then
+        log_error "$SQLITE_MODULE_NAME" "sqlite_log_chain_archived" \
+            "Failed to insert chain event: chain_archived vm=$vm_name"
+        return 1
+    fi
+
+    log_debug "$SQLITE_MODULE_NAME" "sqlite_log_chain_archived" \
+        "Chain event logged: chain_archived vm=$vm_name chain=$chain_id restore_points=$checkpoint_count"
+    return 0
+}
+
 # Log a configuration change event
 # Arguments:
-#   $1 - event_type (config_loaded|policy_applied|policy_override|policy_changed|
+#   $1 - event_type (config_loaded|policy_applied|policy_override|policy_change|
 #                    config_missing|config_error|script_start|script_end|
 #                    audit_start|audit_complete|manifest_rebuilt|state_backup|
-#                    csv_recovered|lock_contention)
+#                    csv_recovered|lock_contention|backup_dir_absent|
+#                    backup_dir_cleared)
 #   $2 - config_source (path, optional)
 #   $3 - vm_name (optional)
 #   $4 - setting_name (optional)
@@ -2483,9 +2758,8 @@ export -f sqlite_session_end
 export -f sqlite_get_session_id
 export -f sqlite_log_vm_backup
 export -f sqlite_log_replication_run
-export -f sqlite_log_replication_vm
-export -f sqlite_log_replication_vms
 export -f sqlite_log_chain_event
+export -f sqlite_log_chain_archived
 export -f sqlite_log_config_event
 export -f sqlite_log_file_operation
 export -f sqlite_log_period_event

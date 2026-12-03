@@ -385,10 +385,26 @@ cloud_replication_acquire_lock() {
         fi
     fi
     
-    # Save parent EXIT trap, then set compound trap that does both:
-    # release our lock AND run the parent's cleanup (session end, lock removal, etc.)
+    # While the lock is held, the EXIT trap is _cloud_replication_on_exit: it
+    # releases the lock on every way out of the process that holds it, an
+    # interrupt or a stop included, then runs the exit handler saved here;
+    # cloud_replication_release_lock puts that handler back. Only the script's
+    # own shell can have one to save: in a session that runs cloud replication
+    # in its own shell (REPLICATION_ORDER local_first or cloud_first) it is the
+    # session's exit clean-up, which must still run after an interrupt or a
+    # stop; the module run on its own has none. A background copy of the
+    # session's shell, ( ... ) & (the simultaneous order), has none either:
+    # bash reset its traps, although `trap -p` there still reports the
+    # session's handler, and running that handler in the copy would end the
+    # session (its record, its lock file, its report) while the session goes
+    # on. $$ is the session's process number in the copy too, so it cannot
+    # tell the two apart; $BASHPID equals $$ only in the script's own shell.
     _CLOUD_REPL_SAVED_EXIT_TRAP=$(trap -p EXIT | sed "s/^trap -- '//;s/' EXIT$//")
-    trap 'cloud_replication_release_lock; eval "$_CLOUD_REPL_SAVED_EXIT_TRAP"' EXIT
+    if [[ "$BASHPID" != "$$" ]]; then
+        _CLOUD_REPL_SAVED_EXIT_TRAP=""
+    fi
+    _CLOUD_REPL_EXIT_TRAP_PID=$BASHPID
+    trap '_cloud_replication_on_exit' EXIT
     
     return 0
 }
@@ -411,11 +427,49 @@ cloud_replication_release_lock() {
         fi
     fi
     
-    # Restore parent EXIT trap now that our lock is released
-    if [[ -n "${_CLOUD_REPL_SAVED_EXIT_TRAP:-}" ]]; then
-        trap "$_CLOUD_REPL_SAVED_EXIT_TRAP" EXIT
-        unset _CLOUD_REPL_SAVED_EXIT_TRAP
+    # Put back the exit handler the lock's EXIT trap replaced (see the end of
+    # cloud_replication_acquire_lock), in the process that set that trap only:
+    # the script's own handler in the script's own shell, none in a background
+    # copy of it.
+    if [[ "${_CLOUD_REPL_EXIT_TRAP_PID:-}" == "$BASHPID" ]]; then
+        if [[ -n "${_CLOUD_REPL_SAVED_EXIT_TRAP:-}" ]]; then
+            # shellcheck disable=SC2064  # the saved handler's own text, set back as it was
+            trap -- "$_CLOUD_REPL_SAVED_EXIT_TRAP" EXIT
+        else
+            trap - EXIT
+        fi
+        unset _CLOUD_REPL_EXIT_TRAP_PID _CLOUD_REPL_SAVED_EXIT_TRAP
     fi
+}
+
+# The lock's EXIT trap, set by cloud_replication_acquire_lock while the lock is
+# held. It releases the lock, then runs the exit handler the process had before,
+# if it had one, with the status the process is exiting with: the release must
+# not change the $? that handler reads (the session's exit clean-up tells an
+# interrupt, 130, and a stop, 143, by it).
+# shellcheck disable=SC2317  # reached through the EXIT trap only
+_cloud_replication_on_exit() {
+    local _crl_rc=$? _crl_saved=""
+    # The saved handler is run only in the process that set this trap: a
+    # second guard, beside the one in cloud_replication_acquire_lock, against
+    # running the session's exit clean-up in any other process.
+    if [[ "${_CLOUD_REPL_EXIT_TRAP_PID:-}" == "$BASHPID" ]]; then
+        _crl_saved="${_CLOUD_REPL_SAVED_EXIT_TRAP:-}"
+    fi
+    # The process is exiting: the release below puts no handler back.
+    unset _CLOUD_REPL_EXIT_TRAP_PID _CLOUD_REPL_SAVED_EXIT_TRAP
+    cloud_replication_release_lock
+    if [[ -n "$_crl_saved" ]]; then
+        _cloud_replication_exit_status "$_crl_rc"
+        eval "$_crl_saved"
+    fi
+    return "$_crl_rc"
+}
+
+# Returns its argument, so that the command after it reads it as $?.
+# shellcheck disable=SC2317  # reached from _cloud_replication_on_exit only
+_cloud_replication_exit_status() {
+    return "$1"
 }
 
 #=============================================================================
@@ -830,8 +884,8 @@ run_cloud_replication_batch() {
             # Don't record log_file if it doesn't actually exist on disk
             [[ -n "$log_file" && ! -f "$log_file" ]] && log_file=""
             
-            local run_id
-            run_id=$(sqlite_log_replication_run \
+            # sqlite_log_replication_run prints the new row's id; nothing here reads it.
+            sqlite_log_replication_run \
                 "$dest_name" \
                 "cloud" \
                 "$provider" \
@@ -849,17 +903,8 @@ run_cloud_replication_batch() {
                 "${CLOUD_REPLICATION_DEST_TOTAL[$dest_name]:-0}" \
                 "${CLOUD_REPLICATION_DEST_SPACE_KNOWN[$dest_name]:-0}" \
                 "${CLOUD_REPLICATION_DEST_THROTTLE[$dest_name]:-0}" \
-                "${CLOUD_REPLICATION_DEST_BWLIMIT[$dest_name]:-}")
+                "${CLOUD_REPLICATION_DEST_BWLIMIT[$dest_name]:-}" >/dev/null
             
-            # Log VMs included in this replication
-            if [[ -n "$run_id" ]] && [[ ${#VM_BACKUP_RESULTS[@]} -gt 0 ]]; then
-                local vm_names=()
-                for result in "${VM_BACKUP_RESULTS[@]}"; do
-                    IFS='|' read -r vm vm_status rest <<< "$result"
-                    [[ "$vm_status" == "SUCCESS" ]] && vm_names+=("$vm")
-                done
-                [[ ${#vm_names[@]} -gt 0 ]] && sqlite_log_replication_vms "$run_id" "$status" "${vm_names[@]}"
-            fi
         done
         cloud_log_debug "SQLite replication runs logged"
     fi

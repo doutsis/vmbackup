@@ -3,9 +3,11 @@
 # lib/libvirt.sh — libvirt domain / XML / pool helpers
 #
 # UNI-013 (Phase 6 commit 4): single source of truth for every generic
-# libvirt operation used by vmbackup.sh and vmrestore.sh. 23 functions
-# across 5 groups, replacing 65 distinct virsh callsites in the two
-# binaries (vmbackup 39 + vmrestore 26).
+# libvirt operation used by vmbackup.sh and vmrestore.sh. 24 functions
+# across 5 groups: 23 replace 65 distinct virsh callsites in the two
+# binaries (vmbackup 39 + vmrestore 26), and the 24th,
+# lv_chain_recorded_uuid (147, G2), reads a backup chain's stored domain
+# XML instead of calling libvirt (see Conventions).
 #
 # Out of scope (KEEPERs — stay inline in callers, annotated
 # `# [LIBVIRT-KEEPER: <reason>]`):
@@ -21,6 +23,8 @@
 #   * No sudo (binaries already run as root via systemd).
 #   * Default `qemu:///system` connection (no --connect needed).
 #   * No xmllint dependency — POSIX grep/sed/awk only.
+#   * lv_chain_recorded_uuid (147) is the one helper that reads stored files
+#     instead of asking libvirt: a backup chain's saved domain XML (find + awk).
 #
 # Bootstrap: sourced by vmbackup.sh, vmrestore.sh via `source_lib_or_die`.
 ##############################################################################
@@ -119,6 +123,67 @@ lv_dump_xml_to_file() {
 lv_xml_has_tpm() {
   local vm=$1
   virsh dumpxml "$vm" 2>/dev/null | grep -q "<tpm"
+}
+
+# Print the domain UUID a stored backup chain records for the machine it was
+# backed up from (147: telling apart a chain backed up from a different
+# machine that had the same VM name). Unlike the other helpers here it makes
+# NO virsh call and needs no domain: it reads only the chain's own saved
+# domain XML under <chain_dir>, so a host with just the backup tree mounted
+# reads the same. Defined here, not in either binary, because both read a
+# chain's recorded machine the same way (cross-tool logic lives in lib/).
+#   Source: the <uuid> element of every vmconfig.virtnbdbackup.*.xml file
+#   directly in <chain_dir> or, only when there is none, of every *.xml file
+#   directly in <chain_dir>/config/. Each value has surrounding white space
+#   removed and is lower-cased; empty values are ignored.
+#   Known   -> exactly one distinct value: print it on one line, return 0.
+#   Unknown -> print nothing, return 1: no such file, no value, more than one
+#              distinct value, or <chain_dir>, its config/ or one of those
+#              files cannot be read. A missing UUID is unknown, never a
+#              mismatch.
+# Read-only; silent on stderr; reads no stdin, no catalogue and no libvirt;
+# keeps no global state (safe inside $(...)); nounset-safe (vmrestore runs
+# set -u) and needs no set -e.
+lv_chain_recorded_uuid() {
+  local _c=${1:-} _f _val=""
+  local -a _xml=()
+  [[ -n $_c ]] || return 1
+  # Anchor a relative path with ./ so neither find nor awk can take it for
+  # an option or for an awk "var=value" assignment.
+  [[ $_c == /* ]] || _c="./$_c"
+  [[ -d "$_c" && -r "$_c" && -x "$_c" ]] || return 1
+  while IFS= read -r -d '' _f; do
+    _xml+=("$_f")
+  done < <(find "$_c" -maxdepth 1 -type f -name 'vmconfig.virtnbdbackup.*.xml' -print0 2>/dev/null)
+  if (( ${#_xml[@]} == 0 )) && [[ -d "$_c/config" ]]; then
+    [[ -r "$_c/config" && -x "$_c/config" ]] || return 1
+    while IFS= read -r -d '' _f; do
+      _xml+=("$_f")
+    done < <(find "$_c/config" -maxdepth 1 -type f -name '*.xml' -print0 2>/dev/null)
+  fi
+  (( ${#_xml[@]} > 0 )) || return 1
+  for _f in "${_xml[@]}"; do
+    [[ -r "$_f" ]] || return 1
+  done
+  _val=$(LC_ALL=C awk '
+    function emit(s,    v) {
+      while (match(s, /<uuid[[:space:]]*>[^<]*<\/uuid[[:space:]]*>/)) {
+        v = substr(s, RSTART, RLENGTH)
+        s = substr(s, RSTART + RLENGTH)
+        sub(/^<uuid[[:space:]]*>/, "", v)
+        sub(/<\/uuid[[:space:]]*>$/, "", v)
+        sub(/^[[:space:]]+/, "", v)
+        sub(/[[:space:]]+$/, "", v)
+        v = tolower(v)
+        if (v != "" && !(v in seen)) { seen[v] = 1; n++; one = v }
+      }
+    }
+    FNR == 1 && NR > 1 { emit(buf); buf = "" }
+    { buf = buf $0 "\n" }
+    END { emit(buf); if (n == 1) print one; else exit 3 }
+  ' "${_xml[@]}" 2>/dev/null) || return 1
+  [[ -n $_val ]] || return 1
+  printf '%s\n' "$_val"
 }
 
 # ============================================================================
@@ -275,6 +340,7 @@ lv_pool_refresh() {
 export -f lv_daemon_alive lv_libvirt_version lv_list_all_domains
 export -f lv_domain_exists lv_domain_state lv_domain_uuid
 export -f lv_dump_xml lv_dump_xml_to_file lv_xml_has_tpm
+export -f lv_chain_recorded_uuid
 export -f lv_list_disk_paths lv_list_disk_targets lv_list_iface_macs
 export -f lv_define_xml lv_undefine_domain
 export -f lv_suspend lv_resume lv_domjobabort

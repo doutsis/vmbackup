@@ -29,33 +29,33 @@
 #   vmrestore --help
 #
 # Repository:
-#   https://github.com/doutsis/vmrestore
+#   https://github.com/doutsis/vmbackup (vmrestore is part of that package)
 #
 # Relationship to vmbackup:
-#   vmrestore is a standalone script — no shared code, no sourced modules,
-#   no runtime coupling to vmbackup.sh. But it exclusively restores backups
-#   created by vmbackup. The two scripts are complementary halves of one
-#   system: vmbackup backs up, vmrestore restores.
+#   vmrestore and vmbackup.sh ship in one package with one version, and share
+#   lib/ (the cross-tool helpers) and the SQLite catalogue. vmrestore sources
+#   nothing from modules/ and never runs vmbackup.sh. It restores only backups
+#   created by vmbackup: vmbackup backs up, vmrestore restores.
 #
 #################################################################################
 #
 # SCRIPT ARCHITECTURE
 # ===================
-# Single self-contained script. No modules, no database,
-# no runtime dependency on vmbackup.
+# One script plus the shared lib/ helpers. It uses the catalogue when it can
+# open it; a restore never depends on the catalogue, nor runs vmbackup.sh.
 #
-# Section layout (search with "# ── Section Name"):
+# Section layout, main sections only (search with "# ── Section Name"):
 #
 #   Logging                  Log file init, structured log_info/warn/error
 #   Configuration            Backup path resolution from vmbackup config
-#   Pre-flight Free Space    Destination capacity check before restore
+#   Pre-flight Free Space Check  Destination capacity check before restore
 #   Backup Detection         Full vs incremental, checkpoint enumeration
 #   Path Resolution          Period/chain/archive path discovery
 #   Listing                  --list and --list-restore-points output
+#   Disk Enumeration         enumerate_disks() for --disk validation/display
 #   Storage Pool Refresh     Longest-prefix pool match + virsh pool-refresh
 #   TPM Restore              swtpm state dir recreation at correct UUID
 #   New-Identity Define      Clone mode: strip UUID/MACs, rename, define
-#   Disk Enumeration         enumerate_disks() for --disk validation/display
 #   Disk Collision Protection  Predict output files, check for conflicts
 #   Core Restore             Main restore_vm() orchestration function
 #   Verify / Dump            --verify checksum validation, --dump output
@@ -79,7 +79,7 @@
 #
 # DISCLAIMER
 # ==========
-# 100% vibe coded. Could be 100% wrong.
+# 100% vibe coded. Could be %100 wrong.
 # Appropriate testing in any and all environments is required.
 # Build your own confidence that the backups work.
 # Backups are only as good as your restores.
@@ -130,9 +130,9 @@ source_lib_or_die vm_name_utils.sh
 
 # UNI-007: Source period-helper library. Provides get_vm_periods,
 # get_vm_periods_for_policy, detect_period_policy, calculate_any_period_age.
-# vmrestore consumes get_vm_periods (in list_periods); the other three are
-# unused here but loaded for symmetry with vmbackup. See Phase 3 spec §4
-# commit 2.
+# vmrestore consumes get_vm_periods (in list_periods and _vmr_vm_identity)
+# and detect_period_policy (in _vmr_chain_vm_dir); the other two are unused
+# here but loaded for symmetry with vmbackup. See Phase 3 spec §4 commit 2.
 source_lib_or_die period.sh
 
 # UNI-309: Source backup-tree walker (skeletal, D2). Provides walk_backup_tree()
@@ -1170,6 +1170,148 @@ chain_check_complete() {
     return 0
 }
 
+# ── Chain Machine Identity (147) ─────────────────────────────────────────────
+# Backup folders are keyed on the VM's NAME, so a VM deleted and recreated
+# under the same name resumes into the same folder: the chain archived when the
+# new machine was first backed up (stale_metadata), and any older chain, came
+# from a DIFFERENT MACHINE. --list-restore-points marks such a chain and a
+# restore from one logs a WARN; neither blocks (the INT-16 precedent: mark,
+# explain, let the operator proceed). Derived from the backup tree alone - the
+# stored domain XML is the source of truth; the catalogue and libvirt are never
+# read here, so a DR host without the domain or the catalogue lists the same.
+#
+#   recorded UUID    lv_chain_recorded_uuid (lib/libvirt.sh, the one reader
+#                    both binaries share):
+#                    the one distinct <uuid> value (surrounding white space
+#                    removed, lower-cased) in the chain directory's
+#                    vmconfig.virtnbdbackup.*.xml files or, only when it has none
+#                    of those, its config/*.xml files. None, more than one, or an
+#                    unreadable file = UNKNOWN.
+#   VM directory     _vmr_chain_vm_dir: <V>/<P>/.archives/chain-* and
+#                    <V>/.archives/chain-* -> <V>; a period folder <V>/<P> -> <V>;
+#                    anything else is itself (accumulate root / folder named
+#                    directly).
+#   current identity _vmr_vm_identity: the recorded UUID of the chain of <V> -
+#                    root, period folders, every archived chain - holding the
+#                    newest *.data. UNKNOWN when <V> has no *.data, when that
+#                    chain's UUID is unknown, when chains with different (or
+#                    unknown) UUIDs tie on that time, or when part of <V> cannot
+#                    be read.
+#   different        chain_from_different_machine: both known and unequal.
+# UNKNOWN IS NEVER DIFFERENT: a chain with no stored UUID, or a VM whose
+# identity cannot be told, carries no mark and logs no warning.
+declare -gA _VMR_IDENT_MEMO=()   # VM dir -> "k<uuid>" | "u" (unknown)
+_VMR_IDENT_OUT=""
+_CHAIN_FOREIGN_REASON=""
+
+# Absolute, lexically normalised path. Symlinks are NOT resolved, so the
+# .archives / period-folder layout read below is the one the caller named.
+_vmr_logical_path() {
+    local _p="${1:-}" _out=""
+    [[ -n "$_p" ]] || return 1
+    _out=$(realpath -s -m -- "$_p" 2>/dev/null) || _out=""
+    if [[ -z "$_out" ]]; then
+        _out="$_p"
+        [[ "$_out" == /* ]] || _out="$PWD/$_out"
+    fi
+    while [[ "$_out" == */ && "$_out" != "/" ]]; do _out="${_out%/}"; done
+    printf '%s\n' "$_out"
+}
+
+# The VM backup directory a (normalised) chain directory belongs to.
+_vmr_chain_vm_dir() {
+    local _c="${1:-}" _up _q
+    _up="${_c%/*}"; [[ -n "$_up" ]] || _up="/"
+    if [[ "${_up##*/}" == ".archives" ]]; then
+        _q="${_up%/*}"; [[ -n "$_q" ]] || _q="/"
+        if [[ "$(detect_period_policy "${_q##*/}")" != "unknown" ]]; then
+            _q="${_q%/*}"; [[ -n "$_q" ]] || _q="/"
+        fi
+        printf '%s\n' "$_q"
+    elif [[ "$(detect_period_policy "${_c##*/}")" != "unknown" ]]; then
+        printf '%s\n' "$_up"
+    else
+        printf '%s\n' "$_c"
+    fi
+}
+
+# Current identity of VM directory $1 -> _VMR_IDENT_OUT; rc 0 known, 1 unknown.
+# Memoised in a global (never call it inside $(...)).
+_vmr_vm_identity() {
+    local _v="${1:-}"
+    _VMR_IDENT_OUT=""
+    [[ -n "$_v" ]] || return 1
+    if [[ -n "${_VMR_IDENT_MEMO[$_v]+x}" ]]; then
+        [[ "${_VMR_IDENT_MEMO[$_v]}" == k* ]] || return 1
+        _VMR_IDENT_OUT="${_VMR_IDENT_MEMO[$_v]#k}"
+        return 0
+    fi
+    _VMR_IDENT_MEMO[$_v]="u"
+    [[ -d "$_v" && -r "$_v" && -x "$_v" ]] || return 1
+    local -a _chains=("$_v") _adirs=("$_v/.archives")
+    local _p _a _c
+    while IFS= read -r _p; do
+        [[ -n "$_p" ]] || continue
+        _chains+=("$_v/$_p")
+        _adirs+=("$_v/$_p/.archives")
+    done < <(get_vm_periods "$_v")
+    for _a in "${_adirs[@]}"; do
+        [[ -d "$_a" ]] || continue
+        [[ -r "$_a" && -x "$_a" ]] || return 1
+        for _c in "$_a"/chain-*; do
+            [[ -d "$_c" ]] && _chains+=("$_c")
+        done
+    done
+    local _i _mt _top _uuid _lines="" _ident=""
+    for _i in "${!_chains[@]}"; do
+        _c="${_chains[$_i]}"
+        [[ -r "$_c" && -x "$_c" ]] || return 1
+        _mt=$(find "$_c" -maxdepth 1 -type f -name '*.data' -printf '%T@\n' 2>/dev/null | LC_ALL=C sort -rn | head -1)
+        if [[ -n "$_mt" ]]; then
+            _lines+="$_mt"$'\t'"$_i"$'\n'
+        fi
+    done
+    [[ -n "$_lines" ]] || return 1
+    _top=$(printf '%s' "$_lines" | LC_ALL=C sort -k1,1rn | head -1)
+    _top="${_top%%$'\t'*}"
+    while IFS=$'\t' read -r _mt _i; do
+        [[ -n "$_mt" && "$_mt" == "$_top" ]] || continue
+        _uuid=$(lv_chain_recorded_uuid "${_chains[$_i]}" 2>/dev/null) || return 1
+        if [[ -z "$_ident" ]]; then
+            _ident="$_uuid"
+        elif [[ "$_ident" != "$_uuid" ]]; then
+            return 1
+        fi
+    done <<< "$_lines"
+    [[ -n "$_ident" ]] || return 1
+    _VMR_IDENT_MEMO[$_v]="k$_ident"
+    _VMR_IDENT_OUT="$_ident"
+    return 0
+}
+
+# Is chain directory $1 FROM A DIFFERENT MACHINE? rc 0 = yes (reason in
+# _CHAIN_FOREIGN_REASON); rc 1 = no, or cannot be told - never an error.
+# A chain is an archived chain directory (parent .archives) or a directory
+# holding *.data; anything else (a period folder with no data) is never
+# marked. Reads files only: writes nothing, prints nothing, reads no stdin.
+chain_from_different_machine() {
+    _CHAIN_FOREIGN_REASON=""
+    local _c _up _v _rec _cur
+    _c=$(_vmr_logical_path "${1:-}") || return 1
+    [[ -n "$_c" && -d "$_c" ]] || return 1
+    _up="${_c%/*}"
+    if [[ "${_up##*/}" != ".archives" ]]; then
+        [[ -n "$(find "$_c" -maxdepth 1 -type f -name '*.data' -print -quit 2>/dev/null)" ]] || return 1
+    fi
+    _rec=$(lv_chain_recorded_uuid "$_c" 2>/dev/null) || return 1
+    _v=$(_vmr_chain_vm_dir "$_c")
+    _vmr_vm_identity "$_v" || return 1
+    _cur="$_VMR_IDENT_OUT"
+    [[ "$_rec" != "$_cur" ]] || return 1
+    _CHAIN_FOREIGN_REASON="this chain was backed up from a different machine that had this VM's name (chain UUID $_rec; the VM's current UUID, from its newest backup, is $_cur)"
+    return 0
+}
+
 # ── PIT Staging Directory ────────────────────────────────────────────────────
 # When a point-in-time restore targets a checkpoint whose disk set differs from
 # the latest checkpoint, virtnbdrestore picks the wrong vmconfig (always latest).
@@ -1225,8 +1367,8 @@ create_pit_staging() {
         # ORDINAL (`sort | sed -n "$((cp+1))p"`), assuming config files are one
         # per checkpoint, oldest-first. That contract is false: vmbackup's
         # backup_vm_config writes change-triggered ${vm}_config_<ts>.xml plus a
-        # ${vm}_config_<YYYYMM>_FIRST marker ('_FIRST' sorts AFTER same-month
-        # timestamps), so the ordinal selects an arbitrary, wrong-vintage XML.
+        # ${vm}_config_<period id>_FIRST marker (YYYYMMDD, YYYY-Www, YYYYMM or
+        # "accumulate"), so the ordinal selects an arbitrary, wrong-vintage XML.
         # PIT staging is entered precisely BECAUSE this checkpoint's disk set
         # differs from latest, so a wrong-topology config would hand
         # virtnbdrestore a mismatched disk set — a silent wrong/partial restore.
@@ -2171,6 +2313,16 @@ restore_vm() {
 
     has_backup_data "$data_dir" || die "No backup data files in: $data_dir" "restore_vm" "$EXIT_VM"
 
+    # 147: inform, never block. A chain whose stored domain XML records a UUID
+    # other than its VM directory's current identity (its newest backup's) was
+    # backed up from a different machine that had this VM's name. Log it once,
+    # after the data check and before INT-16 (unchanged) and the restore, then
+    # carry on as before, with no prompt or new option. Unknown logs nothing.
+    if chain_from_different_machine "$data_dir"; then
+        log_warn "vmrestore.sh" "restore_vm" \
+            "⚠ DIFFERENT MACHINE: $data_dir — $_CHAIN_FOREIGN_REASON. Informational only: this does not block the restore."
+    fi
+
     # INT-16: refuse to restore from an incomplete chain unless the operator
     # has explicitly opted in with --include-incomplete. An incomplete chain
     # (e.g. produced by overlapping backups per INT-15) has missing per-disk
@@ -2658,13 +2810,13 @@ restore_vm() {
             log_warn "vmrestore.sh" "restore_vm" "═══════════════════════════════════════════════════════════"
             log_warn "vmrestore.sh" "restore_vm" "Replaced disk(s) no longer match existing QEMU checkpoint bitmaps."
             log_warn "vmrestore.sh" "restore_vm" ""
-            log_warn "vmrestore.sh" "restore_vm" "If vmbackup ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION=\"yes\":"
+            log_warn "vmrestore.sh" "restore_vm" "If vmbackup ENABLE_AUTO_RECOVERY_ON_CHECKPOINT_CORRUPTION=\"yes\" (default):"
             log_warn "vmrestore.sh" "restore_vm" "  → Next backup will auto-archive old chain and start a fresh FULL."
             log_warn "vmrestore.sh" "restore_vm" ""
-            log_warn "vmrestore.sh" "restore_vm" "If \"warn\" (default):"
-            log_warn "vmrestore.sh" "restore_vm" "  → Next backup will FAIL until checkpoints are manually cleaned."
-            log_warn "vmrestore.sh" "restore_vm" "  → To clean: for cp in \$(virsh checkpoint-list $vm_name --name 2>/dev/null); do"
-            log_warn "vmrestore.sh" "restore_vm" "       virsh checkpoint-delete $vm_name \$cp --metadata; done"
+            log_warn "vmrestore.sh" "restore_vm" "If \"warn\" or \"no\": the next backup does the same if '$vm_name' is still shut off then, or if it is the first backup of a new period."
+            log_warn "vmrestore.sh" "restore_vm" "  → A backup while it runs, in the same period, reports a broken checkpoint chain and does not clear the old checkpoints."
+            log_warn "vmrestore.sh" "restore_vm" "  → So back it up before starting it (sudo vmbackup --run --vm '$vm_name'), or set the value to \"yes\"."
+            log_warn "vmrestore.sh" "restore_vm" "  → Deleting the checkpoints by hand does not help: that backup is then refused as stale checkpoint data."
             log_warn "vmrestore.sh" "restore_vm" "═══════════════════════════════════════════════════════════"
         fi
 
@@ -3390,13 +3542,15 @@ RESTORE:
   --restore-path <path>  Output directory for restored VM (required for DR/clone)
   --backup-path <path>   Backup root (overrides vmbackup.conf)
                          Not needed when --vm is given a full path
-  --period <id>          Specific period (2026-W09, 20260303, 202602)
+  --period <id>          Specific period (2026-W09, 20260303, 202602) whose chain
+                         is still in its folder; an ended period's chains are
+                         archived: pass the chain's path to --vm
   --restore-point <p>    latest (default) | full | restore point number
   --name <name>          Clone with new identity (new UUID, new MACs, isolated NVRAM)
-  --disk <dev[,dev,...]>  Restore specific disk(s) from a multi-disk backup.
+  --disk <dev[,dev,...]>  Restore specific disk(s), of a single- or multi-disk VM.
                          Comma-separated: --disk vda,vdb  or  --disk all
-                         Replaces existing qcow2 file(s) in-place.
-                         For single-disk VMs this is ignored (full restore).
+                         Replaces existing qcow2 file(s) in-place; with
+                         --restore-path, writes them there instead.
 
 CONTROL:
   --skip-config          Restore disk data only, don't define VM
@@ -3442,16 +3596,17 @@ EXAMPLES:
   # Disk restore — point-in-time, roll back vdb to restore point 1
   vmrestore.sh --vm my-server --disk vdb --restore-point 1
 
-  # Restore from specific period
+  # Restore from a period folder (only while its chain is in it: the current
+  # period; an ended period's chains are archived, see the next example)
   vmrestore.sh --vm my-workstation --period 20260302 --restore-path /tmp/restore
 
   # Restore from archived chain
   vmrestore.sh --vm /mnt/backups/vm/my-server/2026-W09/.archives/chain-2026-02-28.1 \
     --restore-path /tmp/restore/archived
 
-  # Inspect
+  # Inspect (--list-restore-points shows every period and its archived chains)
   vmrestore.sh --list-restore-points my-server
-  vmrestore.sh --verify my-workstation --period 20260303
+  vmrestore.sh --verify my-workstation
   vmrestore.sh --list
 EOF
     exit 0
@@ -3692,6 +3847,11 @@ main() {
                         case $? in
                             1) echo "  ⚠ INCOMPLETE: $_CHAIN_INCOMPLETE_REASON" ;;
                         esac
+                        # 147: mark a chain backed up from a different machine that
+                        # had this VM's name (inform, never block).
+                        if chain_from_different_machine "$data_dir"; then
+                            echo "  ⚠ DIFFERENT MACHINE: $_CHAIN_FOREIGN_REASON"
+                        fi
                         echo ""
                         show_restore_points "$data_dir"
 
@@ -3716,6 +3876,13 @@ main() {
                                 local _crc=$?
                                 local _cmark=""
                                 [[ "$_crc" -eq 1 ]] && _cmark=" ⚠ INCOMPLETE"
+                                # 147: a chain from a different machine that had this
+                                # VM's name - marker after INT-16's, reason line below.
+                                local _cforeign=false
+                                if chain_from_different_machine "$chain"; then
+                                    _cforeign=true
+                                    _cmark+=" ⚠ DIFFERENT MACHINE"
+                                fi
                                 if [[ "$_crc" -eq 1 && "$OPT_INCLUDE_INCOMPLETE" != true ]]; then
                                     # By default still show the row but flag it; show reason
                                     # on a continuation line for operator visibility.
@@ -3731,6 +3898,9 @@ main() {
                                     else
                                         printf "    %-30s %6s  %s%s\n" "$cname" "$csize" "$ctype" "$_cmark"
                                     fi
+                                fi
+                                if [[ "$_cforeign" == true ]]; then
+                                    printf "      ⚠ DIFFERENT MACHINE: %s\n" "$_CHAIN_FOREIGN_REASON"
                                 fi
                                 show_restore_points "$chain"
                             done

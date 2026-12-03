@@ -65,6 +65,19 @@ load_vmbackup_modules() {
             return 1
         }
     fi
+
+    # Report-only self-check of the rotation policy helpers: missing ones are
+    # named, but never fail the load, whose rc decides whether vmbackup runs.
+    local helper missing=""
+    for helper in is_known_rotation_policy _rotation_policy_safe_default \
+            _policy_warn_once _policy_warn_runid _policy_warn_store_path \
+            _policy_warn_store_usable; do
+        declare -f "$helper" >/dev/null 2>&1 || missing+=" $helper"
+    done
+    if [[ -n "$missing" ]]; then
+        log_error "vmbackup_integration.sh" "load_vmbackup_modules" \
+            "Rotation policy helpers missing:${missing} — rotation_module.sh did not load completely, so unrecognised rotation policies are not handled as designed"
+    fi
     return 0
 }
 
@@ -335,9 +348,20 @@ post_backup_hook() {
         
         # G2/G7: Update chain health in SQLite (success)
         # DUP-10: $checkpoint is already the disk-based count (see chain_id derivation above).
+        # 147/C1: the ninth argument is the domain's UUID: the one value
+        # perform_backup read from libvirt just before the engine's last attempt
+        # (_ENGINE_INVOKED_UUID), so this row and the backup's vm_backups row
+        # agree. It is read now only when no engine run is recorded for this VM.
+        # Empty -> NULL, "unknown".
         if declare -f sqlite_update_chain_health >/dev/null 2>&1; then
+            local vm_uuid=""
+            if [[ -n "${_ENGINE_INVOKED_VM:-}" && "${_ENGINE_INVOKED_VM:-}" == "$vm_name" ]]; then
+                vm_uuid="${_ENGINE_INVOKED_UUID:-}"
+            else
+                vm_uuid=$(lv_domain_uuid "$vm_name" 2>/dev/null) || vm_uuid=""
+            fi
             sqlite_update_chain_health "$vm_name" "$period_id" "$backup_dir" \
-                "active" "$checkpoint" "" "" "$policy"
+                "active" "$checkpoint" "" "" "$policy" "$vm_uuid"
         fi
         
     elif [[ "$backup_status" == "failed" ]]; then
@@ -348,8 +372,21 @@ post_backup_hook() {
         if [[ -n "$chain_id" ]] && declare -f sqlite_update_chain_health >/dev/null 2>&1; then
             local checkpoint
             checkpoint=$(get_restore_point_count "$backup_dir")
+            # 147/C1: only a backup that reached the engine (perform_backup set
+            # _ENGINE_INVOKED_VM for it) passes a ninth argument, the domain
+            # UUID read just before the engine's last attempt: the chain on
+            # disk is then the one the engine was writing for this domain. No
+            # libvirt read here. A backup that failed before the engine (a
+            # stale-metadata directory refused, or whose archive failed) did
+            # not write the chain in its folder, which may be another machine's,
+            # so it passes none (sqlite_update_chain_health's header says what
+            # vm_uuid then becomes).
+            local -a uuid_arg=()
+            if [[ -n "${_ENGINE_INVOKED_VM:-}" && "${_ENGINE_INVOKED_VM:-}" == "$vm_name" ]]; then
+                uuid_arg=("${_ENGINE_INVOKED_UUID:-}")
+            fi
             sqlite_update_chain_health "$vm_name" "$period_id" "$backup_dir" \
-                "active" "$checkpoint" "backup_failed" "$error_message" "$policy"
+                "active" "$checkpoint" "backup_failed" "$error_message" "$policy" "${uuid_arg[@]}"
         fi
         
         log_warn "vmbackup_integration.sh" "post_backup_hook" \
@@ -367,7 +404,16 @@ post_backup_hook() {
         # Tier 1: Active policy retention (count-based, current policy format)
         run_retention_for_vm "$vm_name"
         
-        # Tier 2: Orphaned policy retention (age-based, previous policy formats)
+        # Tier 2: Orphaned policy retention (age-based): period directories of
+        # previous policy formats, and the flat chain and VM-root .archives a
+        # change away from accumulate stranded (_stranded_accum_pass). The latter
+        # is mirrored read-only, in a dry run, by backup_vm's dry-run success
+        # branch (vmbackup.sh, stranded_accumulate_preview); change the two
+        # together. The mirror judges with no running session and without the
+        # records a real run writes before its retention, so on the night of a
+        # VM's first successful backup after a move back from never it can
+        # keep the chain without the WARN this pass logs (see the DRY RUN part
+        # of the STRANDED ACCUMULATE CHAIN banner, retention_module.sh).
         if declare -f run_orphan_retention_for_vm >/dev/null 2>&1; then
             run_orphan_retention_for_vm "$vm_name"
         fi
@@ -380,9 +426,43 @@ post_backup_hook() {
 # UTILITY FUNCTIONS
 #################################################################################
 
-# Get current period (replaces legacy get_current_month)
+# Get the current period id for a VM (replaces legacy get_current_month).
+# backup_vm compares a backup folder's full-backup marker with it, and
+# backup_vm_config names a period's kept first config copy with it.
+# A VM that has a per-VM override gets the period of its own effective policy,
+# so that its chain restarts at that policy's boundary and not at each boundary
+# of the host default. That holds only while the host default policy has a
+# period id: an empty host period (a host default of never, or one that is not
+# a known policy) leaves every VM on the host default's value, so that such a
+# host keeps the behaviour it had before this function took a VM name
+# (backup_vm compares every marker with an empty id there).
+# The test for "this VM has an override" repeats the one in
+# get_vm_rotation_policy (rotation_module.sh); change the two together.
+# Args: $1 - VM name (optional; without it the host default's period id)
+# Returns: the period id on stdout, with status
+#          10 - the id is the period of the VM's own effective policy
+#               (get_period_id of get_vm_rotation_policy)
+#          otherwise - the id is the host default policy's (empty for never
+#               or an unknown policy), with get_period_id's status for it.
+#               A VM whose own policy has no period id (never) gets this too.
 get_current_month() {
-    get_period_id "${DEFAULT_ROTATION_POLICY:-monthly}"
+    local vm_name="${1:-}"
+    local host_period host_rc
+    host_period=$(get_period_id "${DEFAULT_ROTATION_POLICY:-monthly}")
+    host_rc=$?
+    if [[ -n "$vm_name" && -n "$host_period" ]] \
+        && [[ -v "VM_POLICY[$vm_name]" && -n "${VM_POLICY[$vm_name]}" ]]; then
+        local own_period
+        own_period=$(get_period_id "$(get_vm_rotation_policy "$vm_name")")
+        if [[ -n "$own_period" ]]; then
+            # Status 10 tells the caller this is the VM's own period, not the
+            # host default's; backup_vm's override block acts on it.
+            echo "$own_period"
+            return 10
+        fi
+    fi
+    echo "$host_period"
+    return "$host_rc"
 }
 
 # NOTE: get_chain_size(), get_total_dir_size(), get_restore_point_count()

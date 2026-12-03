@@ -4,8 +4,8 @@
 #
 # When a VM whose libvirt name contains a space (or other char outside
 # [A-Za-z0-9._-]) was backed up under <=0.6.x, its folder is the pre-118 lossy
-# slug (e.g. "Win11_-_CDX"). Under 118 the canonical folder is the slug+hash
-# token (e.g. "Win11_-_CDX-a917cd7415ea"). This migrator renames the folder and
+# slug (e.g. "Office_VM"). Under 118 the canonical folder is the slug+hash
+# token (e.g. "Office_VM-1cdec9402bcb"). This migrator renames the folder and
 # rewrites the catalogue path columns so the existing chain stays addressable
 # and restorable — once, lazily, at cycle start, with zero operator action.
 #
@@ -115,7 +115,7 @@ migrate_vm_layout() {
   if [[ -e "$ld" && ! -e "$nd" ]]; then          # the migration
     # Cross-VM collision (H6 / F-mig104): vm_fs_name_legacy is lossy, so the legacy
     # slug of an UNSAFE-named VM can equal the CANONICAL token of a DIFFERENT,
-    # safe-named VM (e.g. "Win11 CDX".legacy == "Win11_CDX".canonical). That folder
+    # safe-named VM (e.g. "Office VM".legacy == "Office_VM".canonical). That folder
     # is the OTHER VM's live store — never move it (fail closed, manual resolution).
     # Decided purely from the libvirt name set ($2.. = real-name list) => DB-absent-safe.
     # Scoped INSIDE the mv block (ld present, nd absent) so it can NEVER gate the
@@ -158,8 +158,10 @@ migrate_vm_layout() {
 
 # Run the lazy migration over every libvirt-enumerated VM at cycle start. Drives
 # from the libvirt REAL-name list (so reconcile/policy stay real-name-keyed). A
-# VM deleted from libvirt with a lingering legacy folder is not enumerated here;
-# it is handled by the --prune legacy fallback instead.
+# VM deleted from libvirt with a lingering legacy folder is not enumerated here
+# and is not migrated: the nightly stranded-directory sweep (retention_module.sh,
+# 145/T1) reports the folder and, once its grace period has run out, reclaims
+# its period folders (145/R1); by hand, the --prune legacy fallback handles it.
 migrate_all_layouts() {
   if ! declare -f vm_fs_name >/dev/null 2>&1; then return 0; fi
   # Snapshot the full libvirt name set ONCE (before the loop) and thread it to
